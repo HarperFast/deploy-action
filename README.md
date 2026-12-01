@@ -97,7 +97,7 @@ jobs:
           preview: true
 ```
 
-Both jobs stay skipped while `HARPER_PREVIEW_TARGET` is unset or empty, so a copy committed before setup sets it starts nothing.
+Both jobs stay skipped while `HARPER_PREVIEW_TARGET` is unset or empty.
 
 Run setup once from a checkout of the repository, signed in as a `super_user`:
 
@@ -105,7 +105,7 @@ Run setup once from a checkout of the repository, signed in as a `super_user`:
 harper preview setup app=shop
 ```
 
-Setup reads the workflow and refuses one that would give a fork or a PR's code the preview identity. It then enables previews on the cluster, which creates the role and user `<app>-ci-preview` and the trust policies `github-actions-<app>-preview` (environment `preview`) and `github-actions-<app>-preview-cleanup` (environment `preview-cleanup`, drop only). It also sets the `HARPER_PREVIEW_TARGET` repository variable. To remove it all, previews included, run `harper preview teardown app=shop`. Teardown leaves the GitHub side as it is: the workflow, the variable, the environments and the Actions event policy. Remove what no other application's previews in the repository still use.
+Setup reads the workflow and refuses one that would give a fork or a PR's code the preview identity. It then enables previews on the cluster, which creates the role and user `<app>-ci-preview` and the trust policies `github-actions-<app>-preview` (environment `preview`) and `github-actions-<app>-preview-cleanup` (environment `preview-cleanup`, drop only). It also sets the `HARPER_PREVIEW_TARGET` repository variable. To remove it all, previews included, run `harper preview teardown app=shop`. Teardown leaves the GitHub side as it is: the workflow, the variable, the environments and the Actions event policy. Remove what no other workflow in the repository still uses.
 
 Some setup options have a matching input:
 
@@ -196,7 +196,7 @@ With a package the commit is still recorded on the preview. For a directory, als
 
 GitHub's [workflow execution protections](https://docs.github.com/en/actions/concepts/about-actions-policies) add a default policy that blocks `pull_request_target` in public repositories on github.com that have no applicable event policy. It does not apply to private or internal repositories, or to GitHub Enterprise Server. GitHub first announced enforcement for November 2, 2026, and [moved it to December 2, 2026](https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2). Once enforced, a blocked run fails with an error.
 
-To keep previews working in a public repository, allow the event for the preview workflow. `harper preview setup` v5.4.3 and later does this for the starter workflow it writes: it reads the repository's policies, organization and enterprise ones included, and creates `Allow Harper previews (preview.yaml)` when none allows the event yet. It never changes a policy: when one blocks the event, setup says what to change instead, so read its output. The policy lets every job in the file run on `pull_request_target`, so for a workflow you wrote, first check that no job runs a PR's code with the repository's token or secrets, then create the policy as below.
+To keep previews working in a public repository, allow the event for the preview workflow. `harper preview setup` v5.4.3 and later does this for the starter workflow it writes: it reads the repository's policies, organization and enterprise ones included, and creates `Allow Harper previews (preview.yaml)` when none allows the event yet. It never changes a policy: when one blocks the event, or one for the workflow is turned off, setup says what to change instead, so read its output. The policy lets every job in the file run on `pull_request_target`, so for a workflow you wrote, first check that no job runs a PR's code with the repository's token or secrets, then create the policy as below.
 
 A repository admin creates it in the repository's **Settings > Actions > Policies**, also for a repository a personal account owns. An organization owner can instead create one in the organization's **Settings > Actions > Policies** that covers several repositories. Through the [REST API](https://docs.github.com/en/rest/actions/policies), `POST /orgs/ORG/actions/policies` takes the same rules, and its conditions have to name the repositories, with `repository_name`, `repository_id` or `repository_property`, beside `workflow_path`.
 
