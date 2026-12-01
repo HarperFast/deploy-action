@@ -105,7 +105,9 @@ Run setup once from a checkout of the repository, signed in as a `super_user`:
 harper preview setup app=shop
 ```
 
-Setup reads the workflow and refuses one that would give a fork or a PR's code the preview identity. It then enables previews on the cluster, which creates the role and user `<app>-ci-preview` and the trust policies `github-actions-<app>-preview` (environment `preview`) and `github-actions-<app>-preview-cleanup` (environment `preview-cleanup`, drop only). It also sets the `HARPER_PREVIEW_TARGET` repository variable. To remove it all, previews included, run `harper preview teardown app=shop`. Teardown leaves the GitHub side as it is: the workflow, the variable, the environments and the Actions event policy. Remove what no other workflow in the repository still uses.
+Without a terminal to ask in, add `write_workflow=true` for the starter and, in a public repository, `actions_policy=true`. Commit a starter setup wrote to the default branch when setup says to.
+
+Setup reads the workflow and refuses one that would give a fork or a PR's code the preview identity. It then enables previews on the cluster, which creates the role and user `<app>-ci-preview` and the trust policies `github-actions-<app>-preview` (environment `preview`) and `github-actions-<app>-preview-cleanup` (environment `preview-cleanup`, drop only). It also sets the `HARPER_PREVIEW_TARGET` repository variable. To remove it all, previews included, run `harper preview teardown app=shop`. Teardown leaves the GitHub side as it is: the workflow, the variable, the environments and the Actions event policy. Remove what no other workflow or repository still uses.
 
 Some setup options have a matching input:
 
