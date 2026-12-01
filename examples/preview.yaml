@@ -1,14 +1,14 @@
 name: Preview
 on:
-  # Public repos: allow pull_request_target for this workflow in Settings > Actions > Policies
-  # (private/internal repos unaffected): https://github.com/HarperFast/deploy-action#allowing-pull_request_target
+  # In a public repository, an Actions event policy has to allow pull_request_target for this file:
+  # https://github.com/HarperFast/deploy-action#allowing-pull_request_target
   pull_request_target:
     types: [opened, reopened, synchronize, closed]
     branches: [main]
 permissions: {}
 jobs:
   deploy:
-    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    if: vars.HARPER_PREVIEW_TARGET != '' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     environment: preview
     permissions:
@@ -24,7 +24,7 @@ jobs:
           app: shop
           preview: true
   cleanup:
-    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    if: vars.HARPER_PREVIEW_TARGET != '' && github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     environment: preview-cleanup
     permissions:
