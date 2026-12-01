@@ -99,7 +99,6 @@ suite('example workflows', () => {
 		const conditions = [...preview.matchAll(/^ {4}if: (.*)$/gm)].map(([, condition]) => condition);
 		strictEqual(conditions.length, 2);
 		for (const condition of conditions) {
-			// Setup's starter gates both jobs the same way, so a copy committed before setup runs nothing.
 			match(condition, /^vars\.HARPER_PREVIEW_TARGET != '' && /);
 			match(condition, /&& github\.event\.pull_request\.head\.repo\.full_name == github\.repository$/);
 		}
