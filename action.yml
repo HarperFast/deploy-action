@@ -16,8 +16,7 @@ inputs:
     description: Run the PR preview lifecycle instead of a normal deploy
     default: 'false'
   path:
-    description: The directory to deploy as a payload, when not deploying by reference
-    default: '.'
+    description: The directory to deploy as a payload, when not deploying by reference. Defaults to .
   by_ref:
     description: Have the cluster fetch the commit instead of uploading a payload. Defaults to true for previews and when ref is set
   ref:
@@ -59,13 +58,25 @@ inputs:
   github_token:
     description: The token for PR comments and Deployments
     default: ${{ github.token }}
+  build_workflow:
+    description: >-
+      For previews, a workflow file in .github/workflows that builds each PR on pull_request. The preview waits for its
+      run of the PR's head commit and deploys that build instead of deploying by reference. The job needs actions: read
+  build_artifact:
+    description: The name of the artifact the build_workflow run uploads with the app directory
+    default: preview-app
+  build_timeout:
+    description: The longest to wait, in minutes, for the build_workflow run to finish
+    default: '20'
+  url_path:
+    description: A path, such as /shop, added to the preview URL in the PR comment, the Deployment and the url output
 
 outputs:
   outcome:
     description: What the run did, one of deployed, dropped, kept, swept or skipped
     value: ${{ steps.run.outputs.outcome }}
   url:
-    description: The preview URL
+    description: The preview URL, with url_path
     value: ${{ steps.run.outputs.url }}
 
 runs:
@@ -99,3 +110,7 @@ runs:
         INPUT_HARPER_VERSION: ${{ inputs.harper_version }}
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github_token }}
+        INPUT_BUILD_WORKFLOW: ${{ inputs.build_workflow }}
+        INPUT_BUILD_ARTIFACT: ${{ inputs.build_artifact }}
+        INPUT_BUILD_TIMEOUT: ${{ inputs.build_timeout }}
+        INPUT_URL_PATH: ${{ inputs.url_path }}

@@ -1,11 +1,14 @@
 import { deepStrictEqual, match, ok, rejects, strictEqual } from 'node:assert';
-import { resolve } from 'node:path';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative, resolve } from 'node:path';
 import { after, afterEach, before, beforeEach, suite, test } from 'node:test';
 import { GitHubApi } from '../src/githubApi.ts';
 import type { HarperOptions, HarperResult } from '../src/harperCli.ts';
 import { readInputs } from '../src/inputs.ts';
 import { runPreview, type PreviewContext } from '../src/preview.ts';
-import { FakeGitHub } from './support/fakeGitHub.ts';
+import { FakeGitHub, type FakeWorkflowRun } from './support/fakeGitHub.ts';
+import { makeZip, type ZipFile } from './support/zip.ts';
 
 const REPOSITORY = 'acme/shop';
 const SHA = 'a'.repeat(40);
@@ -14,6 +17,8 @@ const URL = 'https://fix-cart.app.cluster.example.com/';
 const RUN_URL = 'https://github.com/acme/shop/actions/runs/1';
 const DEPLOY_OUTPUT = `message: done\nPreview: ${URL}\n`;
 const MARKER = '<!-- harper-deploy-action:preview:shop -->';
+const THIS_RUN = 1;
+const THIS_RUN_CREATED = '2026-12-01T10:00:00Z';
 
 function pullRequestEvent(action: string, overrides: Record<string, unknown> = {}) {
 	return {
@@ -26,24 +31,55 @@ function pullRequestEvent(action: string, overrides: Record<string, unknown> = {
 	};
 }
 
-type HarperScript = (args: string[]) => Partial<HarperResult>;
+type HarperScript = (args: string[], options?: HarperOptions) => Partial<HarperResult>;
+
+const APP: ZipFile[] = [
+	{ name: '.next/' },
+	{ name: '.next/BUILD_ID', contents: 'build-1' },
+	{ name: 'package.json', contents: '{"name":"shop"}' },
+	{ name: 'bin/start', contents: '#!/bin/sh\n', mode: 0o100755 },
+	{ name: 'config/.env', contents: 'NESTED=1' },
+	{ name: '.env', contents: 'SECRET=1' },
+	{ name: '.env.local', contents: 'SECRET=2' },
+	{ name: '.npmrc', contents: 'registry=https://registry.example.com/' },
+	{ name: '.git/config', contents: '[core]' },
+];
+
+/** Every regular file under `directory`, with its contents. */
+function snapshot(directory: string): Record<string, string> {
+	const files: Record<string, string> = {};
+	for (const entry of readdirSync(directory, { recursive: true, withFileTypes: true })) {
+		if (!entry.isFile()) continue;
+		const path = join(entry.parentPath, entry.name);
+		files[relative(directory, path)] = readFileSync(path, 'utf8');
+	}
+	return files;
+}
 
 suite('runPreview', () => {
 	const fake = new FakeGitHub();
 	let calls: { args: string[]; options?: HarperOptions }[];
+	let infos: string[];
 	let notices: string[];
 	let warnings: string[];
 	let delays: number[];
 	let events: string[];
+	let clock: number;
+	let onSleep: (() => void) | undefined;
+	let scratch: string;
 
 	before(() => fake.start());
 	after(() => fake.stop());
 	beforeEach(() => {
 		calls = [];
+		infos = [];
 		notices = [];
 		warnings = [];
 		delays = [];
 		events = [];
+		clock = Date.parse(THIS_RUN_CREATED);
+		onSleep = undefined;
+		scratch = mkdtempSync(join(tmpdir(), 'preview-test-'));
 		fake.comments.length = 0;
 		fake.deployments.length = 0;
 		fake.requests.length = 0;
@@ -56,6 +92,8 @@ suite('runPreview', () => {
 	function context(script: HarperScript = () => ({ stdout: DEPLOY_OUTPUT }), env = {}): PreviewContext {
 		const sleep = async (milliseconds: number) => {
 			delays.push(milliseconds);
+			clock += milliseconds;
+			onSleep?.();
 		};
 		return {
 			inputs: readInputs({
@@ -68,19 +106,23 @@ suite('runPreview', () => {
 			harper: async (args, options) => {
 				calls.push({ args, options });
 				events.push(`harper ${args[1] ?? args[0]}`);
-				return { exitCode: 0, stdout: '', ...script(args) };
+				return { exitCode: 0, stdout: '', ...script(args, options) };
 			},
 			prepareHarper: async () => {
 				events.push('prepare');
 			},
 			github: new GitHubApi({ apiUrl: fake.url, token: 'token', repository: REPOSITORY, sleep }),
 			log: {
+				info: (message) => infos.push(message),
 				notice: (message) => notices.push(message),
 				warning: (message) => warnings.push(message),
 			},
 			repository: REPOSITORY,
+			run: { id: String(THIS_RUN), attempt: 1 },
 			runUrl: RUN_URL,
 			sleep,
+			now: () => clock,
+			scratch,
 		};
 	}
 
@@ -240,6 +282,28 @@ suite('runPreview', () => {
 			);
 			deepStrictEqual(calls[0].args.slice(5), [`sha=${SHA}`]);
 			strictEqual(calls[0].options?.cwd, resolve('dist'));
+		});
+
+		test('url_path points the comment, the Deployment and the url output at the application', async () => {
+			const result = await runPreview(
+				context(undefined, { INPUT_URL_PATH: '/shop/?from=preview' }),
+				'pull_request_target',
+				pullRequestEvent('opened')
+			);
+			const url = `${URL}shop/?from=preview`;
+			deepStrictEqual(result, { outcome: 'deployed', url });
+			ok(fake.comments[0].body.includes(`preview:** ${url}\n`));
+			strictEqual(fake.deployments[0].statuses.at(-1)?.environment_url, url);
+		});
+
+		test('url_path leaves alone a URL it cannot resolve against', async () => {
+			const result = await runPreview(
+				context(() => ({ stdout: 'Preview: fix-cart\n' }), { INPUT_URL_PATH: '/shop' }),
+				'pull_request_target',
+				pullRequestEvent('opened')
+			);
+			strictEqual(result.url, 'fix-cart');
+			match(warnings[0], /not a URL to add url_path to/);
 		});
 
 		test('comment and github_deployment turn those surfaces off', async () => {
@@ -476,6 +540,255 @@ suite('runPreview', () => {
 				/preview: true runs on pull_request_target/
 			);
 			strictEqual(calls.length, 0);
+		});
+	});
+
+	suite('with build_workflow', () => {
+		const BUILD = { INPUT_BUILD_WORKFLOW: 'preview-build.yaml' };
+		const QUICK = { ...BUILD, INPUT_BUILD_TIMEOUT: '1' };
+		let nextRun: number;
+
+		beforeEach(() => {
+			nextRun = 100;
+			fake.workflowRuns = [
+				{
+					id: THIS_RUN,
+					path: '.github/workflows/preview.yaml',
+					head_sha: SHA,
+					head_branch: 'fix/cart',
+					event: 'pull_request_target',
+					status: 'in_progress',
+					conclusion: null,
+					created_at: THIS_RUN_CREATED,
+				},
+			];
+			fake.artifacts = [];
+			fake.archiveAuthorizations = [];
+		});
+
+		/** A successful build of the PR's head commit on its branch here, unless `overrides` say otherwise. */
+		function build(overrides: Partial<FakeWorkflowRun> = {}, files: ZipFile[] = APP): FakeWorkflowRun {
+			const id = nextRun++;
+			const run: FakeWorkflowRun = {
+				id,
+				path: '.github/workflows/preview-build.yaml',
+				head_sha: SHA,
+				head_branch: 'fix/cart',
+				event: 'pull_request',
+				status: 'completed',
+				conclusion: 'success',
+				run_number: id,
+				created_at: THIS_RUN_CREATED,
+				html_url: `https://github.com/acme/shop/actions/runs/${id}`,
+				head_repository: { full_name: REPOSITORY },
+				...overrides,
+			};
+			fake.workflowRuns.push(run);
+			fake.artifacts.push({ id: id + 1000, run: id, name: 'preview-app', expired: false, archive: makeZip(files) });
+			return run;
+		}
+
+		/** Records what the CLI found in its working directory, which the action removes afterwards. */
+		function deployedFiles(): { script: HarperScript; files: () => Record<string, string> } {
+			let files: Record<string, string> = {};
+			return {
+				script: (args, options) => {
+					if (options?.cwd) files = snapshot(options.cwd);
+					return { stdout: DEPLOY_OUTPUT };
+				},
+				files: () => files,
+			};
+		}
+
+		async function failedPreview(env: Record<string, string>, error: RegExp): Promise<void> {
+			await rejects(runPreview(context(undefined, env), 'pull_request_target', pullRequestEvent('opened')), error);
+			strictEqual(calls.length, 0);
+			deepStrictEqual(statesOf(), ['in_progress', 'failure']);
+			match(fake.comments[0].body, /preview failed/);
+			deepStrictEqual(readdirSync(scratch), []);
+		}
+
+		test('deploys the build as a payload, without what could steer the CLI, and removes it after', async () => {
+			build();
+			let files: Record<string, string> = {};
+			let mode = 0;
+			const script: HarperScript = (args, options) => {
+				files = snapshot(options!.cwd!);
+				mode = statSync(join(options!.cwd!, 'bin/start')).mode;
+				return { stdout: DEPLOY_OUTPUT };
+			};
+			const result = await runPreview(context(script, BUILD), 'pull_request_target', pullRequestEvent('opened'));
+			deepStrictEqual(result, { outcome: 'deployed', url: URL });
+			deepStrictEqual(calls[0].args.slice(5), [`sha=${SHA}`]);
+			const cwd = calls[0].options!.cwd!;
+			deepStrictEqual(files, {
+				'.next/BUILD_ID': 'build-1',
+				'package.json': '{"name":"shop"}',
+				'bin/start': '#!/bin/sh\n',
+				'config/.env': 'NESTED=1',
+			});
+			strictEqual(mode & 0o100, 0o100);
+			strictEqual(cwd.startsWith(join(scratch, 'harper-build-')), true);
+			strictEqual(existsSync(cwd), false);
+			deepStrictEqual(fake.archiveAuthorizations, [undefined]);
+			ok(infos.includes('Left out of the deploy: .env, .env.local, .git, .npmrc'));
+			ok(infos.includes('Deploying the build from https://github.com/acme/shop/actions/runs/100'));
+		});
+
+		test("takes the newest run of this repository's own branch at the PR's head, never a fork's", async () => {
+			const only = (contents: string): ZipFile[] => [{ name: 'built-by', contents }];
+			build({ conclusion: 'failure' }, only('an older build'));
+			build({}, only('the newest of this branch'));
+			build({ head_repository: { full_name: 'mallory/shop' } }, only("a fork's branch"));
+			build({ head_branch: 'other' }, only('another branch'));
+			build({ head_sha: NEWER_SHA }, only('another commit'));
+			build({ event: 'push' }, only('another event'));
+			build({ created_at: '2026-12-01T09:50:00Z' }, only('an earlier event, such as before a reopen'));
+			const recorded = deployedFiles();
+			await runPreview(context(recorded.script, BUILD), 'pull_request_target', pullRequestEvent('opened'));
+			deepStrictEqual(recorded.files(), { 'built-by': 'the newest of this branch' });
+		});
+
+		test("never deploys a fork's build of the same commit", async () => {
+			build({ head_repository: { full_name: 'mallory/shop' } });
+			await failedPreview(QUICK, /No preview-build\.yaml run for aaaaaaa after 1 minutes/);
+		});
+
+		test('a first attempt counts a build created just before it, and a rerun any build of the commit', async () => {
+			build({ created_at: '2026-12-01T09:59:00Z' });
+			strictEqual(
+				(await runPreview(context(undefined, BUILD), 'pull_request_target', pullRequestEvent('opened'))).outcome,
+				'deployed'
+			);
+			fake.workflowRuns[1].created_at = '2026-12-01T09:57:00Z';
+			const rerun = { ...context(undefined, BUILD), run: { id: String(THIS_RUN), attempt: 2 } };
+			strictEqual(
+				(await runPreview(rerun, 'pull_request_target', pullRequestEvent('synchronize'))).outcome,
+				'deployed'
+			);
+		});
+
+		test('waits for a build that has not started, then while it is queued and in progress', async () => {
+			let run: FakeWorkflowRun | undefined;
+			onSleep = () => {
+				if (!run) run = build({ status: 'queued', conclusion: null });
+				else if (run.status === 'queued') run.status = 'in_progress';
+				else Object.assign(run, { status: 'completed', conclusion: 'success' });
+			};
+			const result = await runPreview(context(undefined, BUILD), 'pull_request_target', pullRequestEvent('opened'));
+			strictEqual(result.outcome, 'deployed');
+			deepStrictEqual(delays, [15_000, 15_000, 15_000]);
+			deepStrictEqual(infos.slice(0, 3), [
+				'Waiting for a preview-build.yaml run for aaaaaaa',
+				'The preview-build.yaml run for aaaaaaa is queued: https://github.com/acme/shop/actions/runs/100',
+				'The preview-build.yaml run for aaaaaaa is in_progress: https://github.com/acme/shop/actions/runs/100',
+			]);
+		});
+
+		test('gives up on a build that does not finish within build_timeout', async () => {
+			build({ status: 'in_progress', conclusion: null });
+			await failedPreview(
+				QUICK,
+				/preview-build\.yaml run for aaaaaaa is still in_progress after 1 minutes: https:\/\/github\.com\/acme\/shop\/actions\/runs\/100/
+			);
+			deepStrictEqual(delays, [15_000, 15_000, 15_000, 15_000]);
+		});
+
+		for (const conclusion of ['failure', 'cancelled', 'skipped']) {
+			test(`a build that finished as ${conclusion} fails the preview, with a link to it`, async () => {
+				build({ conclusion });
+				await failedPreview(
+					BUILD,
+					new RegExp(
+						`finished as ${conclusion}, so there is nothing to deploy: https://github.com/acme/shop/actions/runs/100`
+					)
+				);
+			});
+		}
+
+		test("a superseded commit's cancelled build leaves the newer commit's run to report", async () => {
+			fake.setPullRequest(12, { state: 'open', sha: SHA }, { state: 'open', sha: NEWER_SHA });
+			build({ conclusion: 'cancelled' });
+			const result = await runPreview(
+				context(undefined, BUILD),
+				'pull_request_target',
+				pullRequestEvent('synchronize')
+			);
+			strictEqual(result.outcome, 'skipped');
+			match(warnings[0], /finished as cancelled/);
+			strictEqual(fake.comments.length, 0);
+		});
+
+		test('fails at once, naming the permission, when the token cannot read Actions', async () => {
+			build();
+			fake.failNext(/GET \/actions\/workflows\//, 403);
+			await failedPreview(BUILD, /answered 403.*permissions: actions: read/s);
+			deepStrictEqual(delays, []);
+		});
+
+		test('keeps waiting through a listing that fails', async () => {
+			build();
+			for (let attempt = 0; attempt < 3; attempt++) fake.failNext(/GET \/actions\/workflows\//, 502);
+			strictEqual(
+				(await runPreview(context(undefined, BUILD), 'pull_request_target', pullRequestEvent('opened'))).outcome,
+				'deployed'
+			);
+			deepStrictEqual(delays, [1000, 2000, 15_000]);
+			match(warnings[0], /Could not list the preview-build\.yaml runs for aaaaaaa, so retrying/);
+		});
+
+		test('build_artifact names the artifact to deploy', async () => {
+			build();
+			fake.artifacts[0].name = 'site';
+			await failedPreview(BUILD, /runs\/100 has no artifact named preview-app: it uploaded none, or it expired/);
+			const recorded = deployedFiles();
+			await runPreview(
+				context(recorded.script, { ...BUILD, INPUT_BUILD_ARTIFACT: 'site' }),
+				'pull_request_target',
+				pullRequestEvent('opened')
+			);
+			strictEqual(recorded.files()['package.json'], '{"name":"shop"}');
+		});
+
+		test('an expired artifact fails clearly', async () => {
+			build();
+			fake.artifacts[0].expired = true;
+			await failedPreview(BUILD, /The preview-app artifact of .*runs\/100 has expired: rerun that build/);
+		});
+
+		for (const [what, files, error] of [
+			[
+				'a symbolic link',
+				[{ name: 'environ', contents: '/proc/self/environ', mode: 0o120777 }],
+				/symbolic link.*environ/,
+			],
+			[
+				'a path out of the directory',
+				[{ name: '../escape', contents: 'x' }],
+				/path this action does not unpack: "\.\.\/escape"/,
+			],
+			['an absolute path', [{ name: '/etc/cron.d/x', contents: 'x' }], /path this action does not unpack/],
+			['a backslash path', [{ name: '..\\escape', contents: 'x' }], /path this action does not unpack/],
+			[
+				'one file twice',
+				[
+					{ name: 'a', contents: '1' },
+					{ name: 'a', contents: '2' },
+				],
+				/EEXIST/,
+			],
+		] as [string, ZipFile[], RegExp][]) {
+			test(`refuses an artifact with ${what}, and leaves nothing behind`, async () => {
+				build({}, [{ name: 'package.json', contents: '{}' }, ...files]);
+				await failedPreview(BUILD, error);
+			});
+		}
+
+		test('a closed PR is dropped without looking for a build', async () => {
+			fake.setPullRequest(12, { state: 'closed', sha: SHA });
+			const result = await runPreview(context(undefined, BUILD), 'pull_request_target', pullRequestEvent('closed'));
+			strictEqual(result.outcome, 'dropped');
+			ok(!fake.requests.some((request) => request.includes('/actions/')));
 		});
 	});
 

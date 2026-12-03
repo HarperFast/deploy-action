@@ -12,6 +12,7 @@ import { join, resolve } from 'node:path';
 import { after, before, suite, test } from 'node:test';
 import { promisify } from 'node:util';
 import { FakeGitHub } from '../support/fakeGitHub.ts';
+import { makeZip } from '../support/zip.ts';
 
 const ROOT = process.env.E2E_ROOT as string;
 const TARGET = process.env.E2E_TARGET ?? 'http://127.0.0.1:9925';
@@ -262,6 +263,56 @@ suite('preview lifecycle', () => {
 		const preview = await component('shop-pr-12');
 		strictEqual(preview.preview.sha, firstCommit);
 		strictEqual(preview.package, undefined);
+	});
+
+	test("build_workflow deploys the artifact of the head commit's build, under url_path", async () => {
+		await trustPolicyAllows(PREVIEW_OPERATIONS);
+		fake.setPullRequest(13, { state: 'open', sha: firstCommit });
+		const now = new Date().toISOString();
+		const run = { head_sha: firstCommit, head_branch: 'e2e/pr-13', created_at: now };
+		fake.workflowRuns = [
+			{
+				...run,
+				id: 1,
+				path: '.github/workflows/preview.yaml',
+				event: 'pull_request_target',
+				status: 'in_progress',
+				conclusion: null,
+			},
+			{
+				...run,
+				id: 2,
+				path: '.github/workflows/preview-build.yaml',
+				event: 'pull_request',
+				status: 'completed',
+				conclusion: 'success',
+				run_number: 1,
+				html_url: `https://github.com/${REPOSITORY}/actions/runs/2`,
+				head_repository: { full_name: REPOSITORY },
+			},
+		];
+		const app = resolve(import.meta.dirname, 'app');
+		const files = readdirSync(app).map((name) => ({ name, contents: readFileSync(join(app, name)) }));
+		// The CLI would refuse to run in a directory whose .env sets a credential.
+		const archive = makeZip([
+			...files,
+			{ name: 'built.txt', contents: 'built' },
+			{ name: '.env', contents: 'HARPER_CLI_PASSWORD=x' },
+		]);
+		fake.artifacts = [{ id: 3, run: 2, name: 'preview-app', expired: false, archive }];
+		const output = await runAction('pull_request_target', pullRequestEvent('opened', 13, firstCommit), {
+			INPUT_BUILD_WORKFLOW: 'preview-build.yaml',
+			INPUT_URL_PATH: '/shop',
+		});
+		strictEqual(output.outcome, 'deployed');
+		strictEqual(output.url, `https://e2e-pr-13.${DOMAIN}/shop`);
+		const preview = await component('shop-pr-13');
+		strictEqual(preview.preview.sha, firstCommit);
+		strictEqual(preview.package, undefined);
+		strictEqual(
+			(await operation({ operation: 'get_component_file', project: 'shop-pr-13', file: 'built.txt' })).message,
+			'built'
+		);
 	});
 
 	test('a saved admin login does not outrank the identity token', async () => {

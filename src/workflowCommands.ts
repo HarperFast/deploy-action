@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 
 export interface WorkflowLog {
+	info(message: string): void;
 	notice(message: string): void;
 	warning(message: string): void;
 }
@@ -12,6 +13,7 @@ function workflowCommand(command: string, message: string): string {
 }
 
 export const workflowLog: WorkflowLog = {
+	info: (message) => console.log(message),
 	notice: (message) => console.log(workflowCommand('notice', message)),
 	warning: (message) => console.log(workflowCommand('warning', message)),
 };

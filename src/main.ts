@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { runDeploy, type ActionResult } from './deploy.ts';
 import { GitHubApi } from './githubApi.ts';
 import { createHarperRunner, type HarperRunner } from './harperCli.ts';
@@ -14,6 +15,7 @@ function requiredVariable(name: string): string {
 
 async function preview(inputs: Inputs, harper: HarperRunner): Promise<ActionResult> {
 	const repository = requiredVariable('GITHUB_REPOSITORY');
+	const runId = requiredVariable('GITHUB_RUN_ID');
 	const serverUrl = process.env.GITHUB_SERVER_URL ?? 'https://github.com';
 	const sleep = (milliseconds: number) => new Promise<void>((done) => setTimeout(done, milliseconds));
 	const payload = JSON.parse(await readFile(requiredVariable('GITHUB_EVENT_PATH'), 'utf8'));
@@ -30,8 +32,11 @@ async function preview(inputs: Inputs, harper: HarperRunner): Promise<ActionResu
 			}),
 			log: workflowLog,
 			repository,
-			runUrl: `${serverUrl}/${repository}/actions/runs/${process.env.GITHUB_RUN_ID}`,
+			run: { id: runId, attempt: Number(process.env.GITHUB_RUN_ATTEMPT ?? 1) },
+			runUrl: `${serverUrl}/${repository}/actions/runs/${runId}`,
 			sleep,
+			now: Date.now,
+			scratch: process.env.RUNNER_TEMP ?? tmpdir(),
 		},
 		requiredVariable('GITHUB_EVENT_NAME'),
 		payload

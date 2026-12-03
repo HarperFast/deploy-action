@@ -1,6 +1,10 @@
 const APP_NAME = /^[a-zA-Z0-9-_]+$/;
 const ARGUMENT = /^([a-zA-Z_]\w*)=/;
 const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
+const WORKFLOW_FILE = /^[\w.-]+\.ya?ml$/;
+// The characters GitHub refuses in an artifact name.
+const ARTIFACT_NAME = /^[^":<>|*?\\/\r\n]+$/;
+const URL_PATH_BASE = 'https://preview.invalid';
 /** The first release with `harper preview`; `^5.4` would not match it, or any 5.4 prerelease. */
 export const DEFAULT_HARPER_VERSION = '>=5.4.0-alpha.1 <6';
 // The action authenticates with the job's identity token alone, and `target` is its own input.
@@ -51,6 +55,10 @@ export interface Inputs {
 	harperVersion: string;
 	timeoutMinutes: number;
 	githubToken: string;
+	buildWorkflow?: string;
+	buildArtifact: string;
+	buildTimeoutMinutes: number;
+	urlPath?: string;
 }
 
 function optionalInput(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -65,11 +73,11 @@ function booleanInput(env: NodeJS.ProcessEnv, name: string, fallback: boolean): 
 	throw new Error(`Input ${name.toLowerCase()} must be true or false, got ${JSON.stringify(value)}`);
 }
 
-function timeoutInput(env: NodeJS.ProcessEnv): number {
-	const value = optionalInput(env, 'TIMEOUT_MINUTES') ?? '30';
+function minutesInput(name: string, value: string | undefined, fallback: number): number {
+	if (value === undefined) return fallback;
 	const minutes = Number(value);
 	if (!Number.isFinite(minutes) || minutes <= 0) {
-		throw new Error(`Input timeout_minutes must be a positive number, got ${JSON.stringify(value)}`);
+		throw new Error(`Input ${name} must be a positive number of minutes, got ${JSON.stringify(value)}`);
 	}
 	return minutes;
 }
@@ -114,6 +122,50 @@ function extraArguments(env: NodeJS.ProcessEnv): string[] {
 	});
 }
 
+/** A normal deploy runs trusted code, so it can build in its own job and deploy `path`. */
+function buildWorkflowInput(env: NodeJS.ProcessEnv, preview: boolean): string | undefined {
+	const workflow = optionalInput(env, 'BUILD_WORKFLOW');
+	if (workflow === undefined) return undefined;
+	if (!WORKFLOW_FILE.test(workflow)) {
+		throw new Error(
+			`Input build_workflow must be a workflow file name in .github/workflows, such as preview-build.yaml, got ${JSON.stringify(workflow)}`
+		);
+	}
+	if (!preview) {
+		throw new Error('Input build_workflow is for previews: set preview: true, or build in this job and set path');
+	}
+	if (optionalInput(env, 'PATH') !== undefined) {
+		throw new Error('Input build_workflow deploys the build it downloads, so leave path unset');
+	}
+	if (booleanInput(env, 'BY_REF', false)) {
+		throw new Error('Input build_workflow deploys the build it downloads as a payload, so by_ref cannot be true');
+	}
+	return workflow;
+}
+
+function artifactInput(env: NodeJS.ProcessEnv): string {
+	const name = optionalInput(env, 'BUILD_ARTIFACT') ?? 'preview-app';
+	if (!ARTIFACT_NAME.test(name)) {
+		throw new Error(`Input build_artifact is not an artifact name: ${JSON.stringify(name)}`);
+	}
+	return name;
+}
+
+/** The path is resolved against the URL the CLI prints, which it must not leave. */
+function urlPathInput(env: NodeJS.ProcessEnv, preview: boolean): string | undefined {
+	const path = optionalInput(env, 'URL_PATH');
+	if (path === undefined) return undefined;
+	if (!preview) throw new Error('Input url_path applies to the preview URL: set it only with preview: true');
+	let origin: string | undefined;
+	try {
+		origin = new URL(path, `${URL_PATH_BASE}/`).origin;
+	} catch {}
+	if (!path.startsWith('/') || path.startsWith('//') || origin !== URL_PATH_BASE) {
+		throw new Error(`Input url_path must be a path on the preview's host, such as /shop, got ${JSON.stringify(path)}`);
+	}
+	return path;
+}
+
 export function readInputs(env: NodeJS.ProcessEnv): Inputs {
 	const app = optionalInput(env, 'APP');
 	if (!app || !APP_NAME.test(app)) {
@@ -121,12 +173,13 @@ export function readInputs(env: NodeJS.ProcessEnv): Inputs {
 	}
 	const preview = booleanInput(env, 'PREVIEW', false);
 	const ref = optionalInput(env, 'REF');
+	const buildWorkflow = buildWorkflowInput(env, preview);
 	return {
 		target: targetInput(env),
 		app,
 		preview,
 		path: optionalInput(env, 'PATH') ?? '.',
-		byRef: booleanInput(env, 'BY_REF', preview || ref !== undefined),
+		byRef: booleanInput(env, 'BY_REF', buildWorkflow === undefined && (preview || ref !== undefined)),
 		ref,
 		restart: optionalInput(env, 'RESTART') ?? 'rolling',
 		credential: booleanInput(env, 'CREDENTIAL', false),
@@ -139,7 +192,11 @@ export function readInputs(env: NodeJS.ProcessEnv): Inputs {
 		deploymentEnvironment: optionalInput(env, 'DEPLOYMENT_ENVIRONMENT') ?? `${app}-preview`,
 		args: extraArguments(env),
 		harperVersion: optionalInput(env, 'HARPER_VERSION') ?? DEFAULT_HARPER_VERSION,
-		timeoutMinutes: timeoutInput(env),
+		timeoutMinutes: minutesInput('timeout_minutes', optionalInput(env, 'TIMEOUT_MINUTES'), 30),
 		githubToken: env.INPUT_GITHUB_TOKEN ?? '',
+		buildWorkflow,
+		buildArtifact: artifactInput(env),
+		buildTimeoutMinutes: minutesInput('build_timeout', optionalInput(env, 'BUILD_TIMEOUT'), 20),
+		urlPath: urlPathInput(env, preview),
 	};
 }

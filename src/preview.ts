@@ -1,4 +1,6 @@
+import { rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { BuildError, downloadBuild } from './build.ts';
 import type { ActionResult } from './deploy.ts';
 import { GitHubApiError, type GitHubApi, type IssueComment, type PullRequest } from './githubApi.ts';
 import type { RunHarper } from './harperCli.ts';
@@ -18,8 +20,13 @@ export interface PreviewContext {
 	github: GitHubApi;
 	log: WorkflowLog;
 	repository: string;
+	/** This workflow run, from GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT. */
+	run: { id: string; attempt: number };
 	runUrl: string;
 	sleep: (milliseconds: number) => Promise<void>;
+	now: () => number;
+	/** Where a downloaded build is unpacked: the runner's temporary directory. */
+	scratch: string;
 }
 
 interface PullRequestEvent {
@@ -214,6 +221,22 @@ function previewDeployArguments({ inputs }: PreviewContext, pullRequest: PullReq
 	];
 }
 
+/** The CLI prints the host's root, where an application served under a path answers 404. */
+function previewUrl({ inputs, log }: PreviewContext, stdout: string): string | undefined {
+	const printed = stdout.match(PREVIEW_URL)?.[1];
+	if (!printed) {
+		log.warning('harper preview deploy printed no preview URL');
+		return undefined;
+	}
+	if (!inputs.urlPath) return printed;
+	try {
+		return new URL(inputs.urlPath, printed).href;
+	} catch {
+		log.warning(`harper preview deploy printed ${printed}, which is not a URL to add url_path to`);
+		return printed;
+	}
+}
+
 /** Undefined when GitHub cannot say; its close event, or the cluster's expiry, still removes the preview. */
 async function readPullRequest(context: PreviewContext, pullRequest: number): Promise<PullRequest | undefined> {
 	try {
@@ -236,14 +259,18 @@ async function deployPreview(context: PreviewContext, pullRequest: PullRequestEv
 	const deployment = await startDeployment(context, pullRequest);
 	let stdout = '';
 	let deployFailure: Error | undefined;
+	let build: string | undefined;
 	try {
+		if (inputs.buildWorkflow) build = await downloadBuild(context, pullRequest);
 		const result = await harper(previewDeployArguments(context, pullRequest), {
-			cwd: inputs.byRef ? undefined : resolve(inputs.path),
+			cwd: build ?? (inputs.byRef ? undefined : resolve(inputs.path)),
 		});
 		stdout = result.stdout;
 		if (result.exitCode !== 0) deployFailure = new Error(`harper preview deploy exited with ${result.exitCode}`);
 	} catch (error) {
 		deployFailure = error as Error;
+	} finally {
+		if (build) await rm(build, { recursive: true, force: true });
 	}
 
 	// Closed while this deployed: the close event's cleanup may have run first, and found nothing to drop.
@@ -264,7 +291,9 @@ async function deployPreview(context: PreviewContext, pullRequest: PullRequestEv
 		if (!deployFailure && deployment !== undefined) await retireDeployments(context, number, { olderThan: deployment });
 		await finishDeployment(context, deployment, deployFailure ? 'failure' : 'inactive');
 		log.notice(`Not reporting ${short(sha)}: PR #${number} has moved on to ${short(after.head.sha)}.`);
-		if (deployFailure) throw deployFailure;
+		// A superseded commit's build is often cancelled by the newer one's, which is no failure of this run.
+		if (deployFailure instanceof BuildError) log.warning(deployFailure.message);
+		else if (deployFailure) throw deployFailure;
 		return { outcome: 'skipped' };
 	}
 	if (deployFailure) {
@@ -274,8 +303,7 @@ async function deployPreview(context: PreviewContext, pullRequest: PullRequestEv
 		throw deployFailure;
 	}
 
-	const url = stdout.match(PREVIEW_URL)?.[1];
-	if (!url) log.warning('harper preview deploy printed no preview URL');
+	const url = previewUrl(context, stdout);
 	await finishDeployment(context, deployment, 'success', url);
 	await retireDeployments(context, number, { keep: deployment });
 	const message =

@@ -117,16 +117,18 @@ Some setup options have a matching input:
 | `dataMode=shared`      | `branched_databases: false` |
 | `credential=true`      | `credential: true`          |
 
+An application served under a path, such as a Next.js app with a `basePath`, sets `url_path` (`url_path: /shop`) so that the comment and the Deployment link to it rather than to the host's root.
+
 In a public repository, an [Actions event policy has to allow `pull_request_target`](#allowing-pull_request_target) for the workflow. Setup v5.4.3 and later create it for the starter workflow they write, after asking (`actions_policy=true` where there is no terminal to ask in), and report a policy that blocks the event instead. For any other workflow, create it yourself.
 
 ### What each event does
 
-| Event                                                  | What the action does                                                                                                                                                                                                                                     |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `opened`, `reopened`, `synchronize`                    | Deploys the PR's head commit by reference, only while the PR is open at that commit. Keeps one PR comment with the URL, updated in place, and a GitHub Deployment with `environment_url`. If the PR closed during the deploy, it drops what it deployed. |
-| `closed`                                               | Drops the preview, marks its Deployments inactive and updates the comment. It retries for two minutes while a deploy still holds the preview, and a PR that was reopened keeps its preview.                                                              |
-| `schedule`, `workflow_dispatch`                        | [Sweeps](#sweeping-missed-previews) the previews of closed PRs.                                                                                                                                                                                          |
-| Anything from a fork, or another `pull_request` action | Nothing. The cluster is never called.                                                                                                                                                                                                                    |
+| Event                                                  | What the action does                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `opened`, `reopened`, `synchronize`                    | Deploys the PR's head commit by reference, or [its build](#apps-that-need-a-build), only while the PR is open at that commit. Keeps one PR comment with the URL, updated in place, and a GitHub Deployment with `environment_url`. If the PR closed during the deploy, it drops what it deployed. |
+| `closed`                                               | Drops the preview, marks its Deployments inactive and updates the comment. It retries for two minutes while a deploy still holds the preview, and a PR that was reopened keeps its preview.                                                                                                       |
+| `schedule`, `workflow_dispatch`                        | [Sweeps](#sweeping-missed-previews) the previews of closed PRs.                                                                                                                                                                                                                                   |
+| Anything from a fork, or another `pull_request` action | Nothing. The cluster is never called.                                                                                                                                                                                                                                                             |
 
 The PR comment and the Deployment are best effort: if either fails, the run warns and the deploy still counts. Deployments use the GitHub environment `<app>-preview` (`deployment_environment`), kept apart from the `preview` environment that gates the job, so its required reviewers and its own deployment records stay out of it.
 
@@ -182,7 +184,66 @@ harper add_oidc_trust id=github-actions-shop-preview-sweep \
 
 ### Apps that need a build
 
-The preview job must not build a PR: that would run the PR's code with the preview identity. Publish each PR commit from a separate, unprivileged `pull_request` workflow, then deploy the result from the preview job, with the package or by pointing `path` at a downloaded artifact:
+The preview job must not build a PR: that would run the PR's code with the preview identity. Build each PR in a separate, unprivileged `pull_request` workflow, and have the preview job deploy what it built.
+
+With `build_workflow`, the action does that. It waits for the build workflow's run of the PR's head commit, downloads the run's artifact through the Actions API, and deploys it as a payload. It takes only a `pull_request` run of the PR's branch in this repository, never a fork's run for the same commit, and the newest of those. The preview fails if that run does not succeed, or has not finished after `build_timeout` minutes.
+
+Commit the build workflow, here `.github/workflows/preview-build.yaml`:
+
+```yaml
+name: Preview build
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: preview-build-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  build:
+    if: vars.HARPER_PREVIEW_TARGET != '' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The PR's head commit, which the preview records, rather than the merge commit.
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: npm ci && npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: preview-app
+          path: |
+            .
+            !.git/
+            !node_modules/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+```
+
+Then give the preview workflow's `deploy` job `actions: read` and name the build workflow:
+
+```yaml
+permissions:
+  actions: read
+  id-token: write
+  pull-requests: write
+  deployments: write
+steps:
+  - uses: HarperFast/deploy-action@v1
+    with:
+      target: ${{ vars.HARPER_PREVIEW_TARGET }}
+      app: shop
+      preview: true
+      build_workflow: preview-build.yaml
+```
+
+The cleanup job stays as it is. The artifact is the PR's code's output, so the action runs nothing from it. It writes only regular files into a new directory, refuses symbolic links and paths that leave that directory, and leaves `.git`, `.env*` and `.npmrc` at its top out of the deploy.
+
+A PR can instead publish a package from its build workflow, and the preview deploy it:
 
 ```yaml
 with:
@@ -192,7 +253,7 @@ with:
   args: package=npm:@acme/shop@pr-${{ github.event.pull_request.number }}
 ```
 
-With a package the commit is still recorded on the preview. For a directory, also set `by_ref: false`.
+With a package the commit is still recorded on the preview.
 
 ## Allowing `pull_request_target`
 
@@ -232,49 +293,55 @@ The policy's event list applies to that workflow alone, and it becomes the only 
 
 ## Inputs
 
-| Input                    | Default              | Description                                                                                                             |
-| ------------------------ | -------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `target`                 | required             | The cluster's operations API URL. The trust policy's audience has to match it. Only a loopback address may use `http`.  |
-| `app`                    | required             | The application's component name.                                                                                       |
-| `preview`                | `false`              | Run the preview lifecycle instead of a normal deploy.                                                                   |
-| `path`                   | `.`                  | The directory to deploy as a payload, when not deploying by reference.                                                  |
-| `by_ref`                 | see description      | Have the cluster fetch the commit. Defaults to `true` for previews and when `ref` is set, otherwise `false`.            |
-| `ref`                    |                      | The commit, branch or tag to deploy by reference. Previews always deploy the PR's head commit.                          |
-| `restart`                | `rolling`            | How a normal deploy restarts Harper, as the CLI's `restart=` argument.                                                  |
-| `credential`             | `false`              | Use the sealed git credential to fetch a private repository.                                                            |
-| `domain`                 | `app.<target host>`  | The preview domain.                                                                                                     |
-| `label`                  |                      | A DNS label added to the preview host, to tell apart previews of several applications on one cluster.                   |
-| `ttl`                    | the CLI's, 7 days    | Days until the cluster expires the preview, capped by the application's `maxTtlDays`.                                   |
-| `branched_databases`     | `true`               | Give each preview its own database branch. `false` shares the cluster's data.                                           |
-| `comment`                | `true`               | Keep one PR comment with the preview URL.                                                                               |
-| `github_deployment`      | `true`               | Record each preview as a GitHub Deployment.                                                                             |
-| `deployment_environment` | `<app>-preview`      | The GitHub environment for those Deployments.                                                                           |
-| `args`                   |                      | More CLI arguments for the deploy, one `key=value` per line.                                                            |
-| `harper_version`         | `>=5.4.0-alpha.1 <6` | The npm version or range of the `harper` CLI.                                                                           |
-| `timeout_minutes`        | `30`                 | The longest each CLI command may run before the action stops it and fails.                                              |
-| `node_version`           | `24`                 | The Node.js version for the CLI, left on `PATH` for later steps. Empty uses the runner's, which must be 22.18 or later. |
-| `github_token`           | `github.token`       | The token for PR comments and Deployments.                                                                              |
+| Input                    | Default              | Description                                                                                                                                                                                                                                                        |
+| ------------------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `target`                 | required             | The cluster's operations API URL. The trust policy's audience has to match it. Only a loopback address may use `http`.                                                                                                                                             |
+| `app`                    | required             | The application's component name.                                                                                                                                                                                                                                  |
+| `preview`                | `false`              | Run the preview lifecycle instead of a normal deploy.                                                                                                                                                                                                              |
+| `path`                   | `.`                  | The directory to deploy as a payload, when not deploying by reference.                                                                                                                                                                                             |
+| `by_ref`                 | see description      | Have the cluster fetch the commit. Defaults to `true` for previews and when `ref` is set, otherwise `false`.                                                                                                                                                       |
+| `ref`                    |                      | The commit, branch or tag to deploy by reference. Previews always deploy the PR's head commit.                                                                                                                                                                     |
+| `restart`                | `rolling`            | How a normal deploy restarts Harper, as the CLI's `restart=` argument.                                                                                                                                                                                             |
+| `credential`             | `false`              | Use the sealed git credential to fetch a private repository.                                                                                                                                                                                                       |
+| `domain`                 | `app.<target host>`  | The preview domain.                                                                                                                                                                                                                                                |
+| `label`                  |                      | A DNS label added to the preview host, to tell apart previews of several applications on one cluster.                                                                                                                                                              |
+| `ttl`                    | the CLI's, 7 days    | Days until the cluster expires the preview, capped by the application's `maxTtlDays`.                                                                                                                                                                              |
+| `branched_databases`     | `true`               | Give each preview its own database branch. `false` shares the cluster's data.                                                                                                                                                                                      |
+| `comment`                | `true`               | Keep one PR comment with the preview URL.                                                                                                                                                                                                                          |
+| `github_deployment`      | `true`               | Record each preview as a GitHub Deployment.                                                                                                                                                                                                                        |
+| `deployment_environment` | `<app>-preview`      | The GitHub environment for those Deployments.                                                                                                                                                                                                                      |
+| `args`                   |                      | More CLI arguments for the deploy, one `key=value` per line.                                                                                                                                                                                                       |
+| `harper_version`         | `>=5.4.0-alpha.1 <6` | The npm version or range of the `harper` CLI.                                                                                                                                                                                                                      |
+| `timeout_minutes`        | `30`                 | The longest each CLI command may run before the action stops it and fails.                                                                                                                                                                                         |
+| `node_version`           | `24`                 | The Node.js version for the CLI, left on `PATH` for later steps. Empty uses the runner's, which must be 22.18 or later.                                                                                                                                            |
+| `github_token`           | `github.token`       | The token for PR comments and Deployments.                                                                                                                                                                                                                         |
+| `build_workflow`         |                      | For previews, a workflow file in `.github/workflows` that builds each PR on `pull_request`. The preview deploys [its build](#apps-that-need-a-build) of the head commit instead of deploying by reference. Needs `actions: read`, and no `path` or `by_ref: true`. |
+| `build_artifact`         | `preview-app`        | The artifact the `build_workflow` run uploads with the application directory.                                                                                                                                                                                      |
+| `build_timeout`          | `20`                 | The longest to wait, in minutes, for the `build_workflow` run to finish.                                                                                                                                                                                           |
+| `url_path`               |                      | A path, such as `/shop`, added to the preview URL in the PR comment, the Deployment and the `url` output. For an application served under a path.                                                                                                                  |
 
 ## Outputs
 
 | Output    | Description                                                                                                                                                                    |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `outcome` | `deployed`, `dropped` (the PR is closed), `kept` (the PR reopened, so its preview stays), `swept`, or `skipped` (a fork, a superseded commit, or an action with nothing to do) |
-| `url`     | The preview URL, when one deployed.                                                                                                                                            |
+| `url`     | The preview URL, with `url_path`, when one deployed.                                                                                                                           |
 
 ## Permissions
 
-| Permission             | Needed for                                         |
-| ---------------------- | -------------------------------------------------- |
-| `id-token: write`      | Authenticating to the cluster. Always required.    |
-| `pull-requests: write` | Reading the PR's state and keeping the PR comment. |
-| `deployments: write`   | GitHub Deployments.                                |
+| Permission             | Needed for                                                                   |
+| ---------------------- | ---------------------------------------------------------------------------- |
+| `id-token: write`      | Authenticating to the cluster. Always required.                              |
+| `pull-requests: write` | Reading the PR's state and keeping the PR comment.                           |
+| `deployments: write`   | GitHub Deployments.                                                          |
+| `actions: read`        | With `build_workflow`: finding the build's run and downloading its artifact. |
 
 Start from `permissions: {}` at the top of the workflow, as the examples do. A normal deploy needs only `id-token: write`, plus `contents: read` if it checks out a private repository.
 
 ## Security
 
 - **The workflow is trusted, not the PR.** Preview jobs run from the default branch and never check out PR code, and the action refuses `preview: true` on `pull_request`. The trust policy pins the workflow file, the branch, `pull_request_target` and the environment.
+- **A build is the PR's code's output.** With `build_workflow`, the preview deploys only an artifact of a `pull_request` run of the PR's branch in this repository, at its head commit. It runs nothing from the artifact, and leaves out what could steer the CLI, which runs in that directory.
 - **Forks never get the identity.** The `if:` on each job is the gate: no token claim names the head repository. The action also skips a fork itself.
 - **The PR's code still runs on the cluster**, with the preview role's rights. That role can deploy and drop only that application's `<app>-pr-<n>` previews. Without `branched_databases: false`, a preview's writes stay in its own database branch, except in the `system` database (users and roles), which cannot be branched.
 - **A preview is the same site as what production serves from the cluster's host name.** Use `__Host-` cookie names and CSRF or `Origin` checks there.
