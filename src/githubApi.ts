@@ -83,10 +83,15 @@ class ArchiveTooLargeError extends Error {
 	name = 'ArchiveTooLargeError';
 }
 
+/** An error closing an unread body says nothing about the request, so it must not replace the reason for closing it. */
+async function discard(response: Response): Promise<void> {
+	await response.body?.cancel().catch(() => {});
+}
+
 async function readArchive(response: Response, maxBytes: number): Promise<Buffer> {
 	const tooLarge = () => new ArchiveTooLargeError(`The artifact's archive is larger than ${maxBytes} bytes`);
 	if (Number(response.headers.get('content-length')) > maxBytes) {
-		await response.body?.cancel();
+		await discard(response);
 		throw tooLarge();
 	}
 	const chunks: Uint8Array[] = [];
@@ -239,12 +244,12 @@ export class GitHubApi {
 			const redirect = await this.#send('GET', url, undefined, 'manual');
 			try {
 				if (redirect.ok) return await readArchive(redirect, maxBytes);
-				await redirect.body?.cancel();
+				await discard(redirect);
 				const location = redirect.headers.get('location');
 				if (!location) throw new Error(`GitHub gave no download URL for artifact ${id}`);
 				const response = await fetch(new URL(location, url), { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
 				if (!response.ok) {
-					await response.body?.cancel();
+					await discard(response);
 					throw new Error(`The download of artifact ${id} answered ${response.status}`);
 				}
 				return await readArchive(response, maxBytes);

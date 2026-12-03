@@ -869,6 +869,11 @@ suite('runPreview', () => {
 				/does not unpack: "\.env\\n::stop-commands::x"/,
 			],
 			[
+				'a legacy workflow command in a name',
+				[{ name: '.env##[warning]spoofed', contents: 'x' }],
+				/does not unpack: "\.env##\[warning\]spoofed"/,
+			],
+			[
 				'one file twice',
 				[
 					{ name: 'a', contents: '1' },

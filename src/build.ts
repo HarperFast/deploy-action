@@ -12,7 +12,8 @@ const GIB = 1024 ** 3;
 const MAX_ARCHIVE_BYTES = 2 * GIB;
 const MAX_FILE_BYTES = GIB;
 const MAX_BUILD_BYTES = 4 * GIB;
-const CONTROL_CHARACTER = /[\x00-\x1f\x7f]/;
+// A logged name could start a workflow command: a control character ends the line, and the runner reads `##[` anywhere.
+const UNSAFE_NAME = /[\x00-\x1f\x7f]|##\[/;
 
 export class BuildError extends Error {
 	name = 'BuildError';
@@ -161,18 +162,12 @@ function isLeftOut(topLevel: string): boolean {
 
 function entryPath(name: string): string[] {
 	const segments = name.replace(/\/$/, '').split('/');
-	// A control character in a logged name could start a workflow command.
-	if (
-		name.includes('\\') ||
-		CONTROL_CHARACTER.test(name) ||
-		segments.some((segment) => ['', '.', '..'].includes(segment))
-	) {
+	if (name.includes('\\') || UNSAFE_NAME.test(name) || segments.some((segment) => ['', '.', '..'].includes(segment))) {
 		throw new BuildError(`The artifact holds a path this action does not unpack: ${JSON.stringify(name)}`);
 	}
 	return segments;
 }
 
-/** Checks every entry against the central directory before writing any. */
 async function unpack(context: PreviewContext, archive: Buffer, directory: string): Promise<void> {
 	const leftOut = new Set<string>();
 	const kept: { entry: ZipEntry; target: string }[] = [];
@@ -228,7 +223,9 @@ export async function downloadBuild(context: PreviewContext, commit: BuildCommit
 		await unpack(context, archive, directory);
 		await stopIfSuperseded(context, commit, (message) => context.log.warning(message));
 	} catch (error) {
-		await rm(directory, { recursive: true, force: true });
+		await rm(directory, { recursive: true, force: true }).catch((removal) =>
+			context.log.warning(`Could not remove the downloaded build: ${removal.message}`)
+		);
 		throw error;
 	}
 	return directory;
