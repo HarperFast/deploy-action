@@ -79,6 +79,26 @@ function nextPage(link: string | null): string | undefined {
 	return link?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
 }
 
+class ArchiveTooLargeError extends Error {
+	name = 'ArchiveTooLargeError';
+}
+
+async function readArchive(response: Response, maxBytes: number): Promise<Buffer> {
+	const tooLarge = () => new ArchiveTooLargeError(`The artifact's archive is larger than ${maxBytes} bytes`);
+	if (Number(response.headers.get('content-length')) > maxBytes) {
+		await response.body?.cancel();
+		throw tooLarge();
+	}
+	const chunks: Uint8Array[] = [];
+	let length = 0;
+	for await (const chunk of response.body ?? []) {
+		length += chunk.length;
+		if (length > maxBytes) throw tooLarge();
+		chunks.push(chunk);
+	}
+	return Buffer.concat(chunks, length);
+}
+
 export class GitHubApi {
 	#apiUrl: string;
 	#token: string;
@@ -209,22 +229,27 @@ export class GitHubApi {
 		return this.#pages(`/actions/runs/${runId}/artifacts?${query}`, 'artifacts');
 	}
 
-	/** GitHub answers with a short-lived signed URL, fetched without the token so that it stays with GitHub's API. */
-	async artifactArchive(id: number): Promise<Buffer> {
+	/**
+	 * GitHub answers with a signed URL that lasts about a minute, so each attempt asks for a new one. It is fetched
+	 * without the token, which stays with GitHub's API.
+	 */
+	async artifactArchive(id: number, maxBytes: number): Promise<Buffer> {
 		const url = `${this.#repositoryUrl}/actions/artifacts/${id}/zip`;
-		const redirect = await this.#send('GET', url, undefined, 'manual');
-		if (redirect.ok) return Buffer.from(await redirect.arrayBuffer());
-		const location = redirect.headers.get('location');
-		if (!location) throw new GitHubApiError('GET', url, redirect.status, 'no Location for the archive');
-		const archiveUrl = new URL(location, url);
 		for (let attempt = 1; ; attempt++) {
+			const redirect = await this.#send('GET', url, undefined, 'manual');
 			try {
-				const response = await fetch(archiveUrl, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
-				if (response.ok) return Buffer.from(await response.arrayBuffer());
-				throw new GitHubApiError('GET', archiveUrl.href, response.status, await response.text());
+				if (redirect.ok) return await readArchive(redirect, maxBytes);
+				await redirect.body?.cancel();
+				const location = redirect.headers.get('location');
+				if (!location) throw new Error(`GitHub gave no download URL for artifact ${id}`);
+				const response = await fetch(new URL(location, url), { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+				if (!response.ok) {
+					await response.body?.cancel();
+					throw new Error(`The download of artifact ${id} answered ${response.status}`);
+				}
+				return await readArchive(response, maxBytes);
 			} catch (error) {
-				if (error instanceof GitHubApiError && error.status < 500) throw error;
-				if (attempt >= GET_ATTEMPTS) throw error;
+				if (error instanceof ArchiveTooLargeError || attempt >= GET_ATTEMPTS) throw error;
 			}
 			await this.#sleep(attempt * RETRY_DELAY_MS);
 		}

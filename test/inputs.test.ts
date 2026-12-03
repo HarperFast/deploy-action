@@ -140,9 +140,16 @@ suite('readInputs', () => {
 			);
 		});
 
-		test('refuses an explicit path or by_ref: true, which would deploy something else', () => {
+		test('refuses an explicit path, by_ref: true, or args that would deploy something else', () => {
 			throws(() => readInputs({ ...preview, INPUT_PATH: '.' }), /leave path unset/);
 			throws(() => readInputs({ ...preview, INPUT_BY_REF: 'true' }), /by_ref cannot be true/);
+			for (const key of ['package', 'deployment_id']) {
+				throws(
+					() => readInputs({ ...preview, INPUT_ARGS: `install_command=npm ci\n${key}=x` }),
+					new RegExp(`args cannot set ${key} with build_workflow`)
+				);
+				strictEqual(readInputs({ ...required, INPUT_ARGS: `${key}=x` }).args[0], `${key}=x`);
+			}
 		});
 
 		test('takes only a workflow file name', () => {
@@ -178,7 +185,9 @@ suite('readInputs', () => {
 				'shop',
 				'//evil.example.com/',
 				'/\\evil.example.com',
+				'/\\preview.invalid/x',
 				'/\t/evil.example.com',
+				'/x\n/y',
 				'https://evil.example.com/',
 				'javascript:alert(1)',
 			]) {

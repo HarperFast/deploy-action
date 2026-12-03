@@ -186,7 +186,7 @@ harper add_oidc_trust id=github-actions-shop-preview-sweep \
 
 The preview job must not build a PR: that would run the PR's code with the preview identity. Build each PR in a separate, unprivileged `pull_request` workflow, and have the preview job deploy what it built.
 
-With `build_workflow`, the action does that. It waits for the build workflow's run of the PR's head commit, downloads the run's artifact through the Actions API, and deploys it as a payload. It takes only a `pull_request` run of the PR's branch in this repository, never a fork's run for the same commit, and the newest of those. The preview fails if that run does not succeed, or has not finished after `build_timeout` minutes.
+With `build_workflow`, the action does that. It waits for the build workflow's run of the PR's head commit, downloads the run's artifact through the Actions API, and deploys it as a payload. It takes only a `pull_request` run of the PR's branch in this repository, never a fork's run for the same commit, and the newest of those. The preview fails if that run does not succeed, or has not finished after `build_timeout` minutes. If the PR closes or moves on to a newer commit meanwhile, the run stops waiting and leaves that commit's run to report.
 
 Commit the build workflow, here `.github/workflows/preview-build.yaml`:
 
@@ -241,7 +241,7 @@ steps:
       build_workflow: preview-build.yaml
 ```
 
-The cleanup job stays as it is. The artifact is the PR's code's output, so the action runs nothing from it. It writes only regular files into a new directory, refuses symbolic links and paths that leave that directory, and leaves `.git`, `.env*` and `.npmrc` at its top out of the deploy.
+The cleanup job stays as it is. The artifact is the PR's code's output, so the action runs nothing from it. It writes only regular files into a new directory, refuses symbolic links and paths that leave that directory, and leaves `.git`, `.env*` and `.npmrc` at its top out of the deploy, in any case. It downloads an archive of up to 2 GiB and unpacks up to 4 GiB, 1 GiB a file. With `build_workflow`, `args` cannot set `package` or `deployment_id`, which would deploy something else.
 
 A PR can instead publish a package from its build workflow, and the preview deploy it:
 

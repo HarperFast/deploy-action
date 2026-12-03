@@ -48,12 +48,14 @@ export interface FakeWorkflowRun {
 	head_repository?: { full_name: string };
 }
 
-export interface FakeArtifact {
+interface FakeArtifact {
 	id: number;
 	run: number;
 	name: string;
 	expired: boolean;
 	archive: Buffer;
+	/** The size the listing gives, if not the archive's. */
+	size?: number;
 }
 
 const REPOSITORY_ROUTE = /^\/repos\/[^/]+\/[^/]+(\/.*)$/;
@@ -262,7 +264,7 @@ export class FakeGitHub {
 		if ((match = route.match(/^GET \/actions\/runs\/(\d+)\/artifacts$/))) {
 			const artifacts = this.artifacts
 				.filter(({ run, name }) => run === Number(match![1]) && name === url.searchParams.get('name'))
-				.map(({ id, name, expired, archive }) => ({ id, name, expired, size_in_bytes: archive.length }));
+				.map(({ id, name, expired, archive, size }) => ({ id, name, expired, size_in_bytes: size ?? archive.length }));
 			return this.#page(response, url, artifacts, 'artifacts');
 		}
 		if ((match = route.match(/^GET \/actions\/artifacts\/(\d+)\/zip$/))) {

@@ -51,6 +51,37 @@ suite('GitHubApi', () => {
 		strictEqual(fake.requests.length, 1);
 	});
 
+	suite('artifactArchive', () => {
+		const archive = Buffer.from('PK archive');
+
+		before(() => {
+			fake.artifacts = [{ id: 7, run: 1, name: 'preview-app', expired: false, archive }];
+		});
+
+		test('asks for a new signed URL on each attempt, since one lasts about a minute', async () => {
+			fake.failNext(/GET \/signed-archives\/7$/, 403);
+			fake.failNext(/GET \/signed-archives\/7$/, 500);
+			deepStrictEqual(await github.artifactArchive(7, 100), archive);
+			deepStrictEqual(
+				fake.requests.filter((request) => request.endsWith('/zip')),
+				Array(3).fill('GET /actions/artifacts/7/zip')
+			);
+		});
+
+		test("reports a refused download as the download's, not as a GitHub API permission", async () => {
+			for (let attempt = 0; attempt < 3; attempt++) fake.failNext(/GET \/signed-archives\/7$/, 403);
+			await rejects(
+				github.artifactArchive(7, 100),
+				(error: Error) => !(error instanceof GitHubApiError) && /artifact 7 answered 403/.test(error.message)
+			);
+		});
+
+		test('stops at once at an archive larger than it takes', async () => {
+			await rejects(github.artifactArchive(7, 4), /larger than 4 bytes/);
+			strictEqual(fake.requests.length, 2);
+		});
+	});
+
 	test('follows pages through the Link header', async () => {
 		fake.pageSize = 2;
 		for (let index = 0; index < 5; index++) fake.addComment(1, `comment ${index}`, 'someone');
