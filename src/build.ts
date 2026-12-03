@@ -1,26 +1,31 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { GitHubApiError, type Artifact, type WorkflowRun } from './githubApi.ts';
+import { GitHubApiError, type Artifact, type PullRequest, type WorkflowRun } from './githubApi.ts';
 import type { PreviewContext } from './preview.ts';
-import { zipEntries } from './zip.ts';
+import { zipEntries, type ZipEntry } from './zip.ts';
 
 const POLL_MS = 15_000;
 /** Both workflows start on one event, so the build's run can be created a little before this one. */
 const SAME_EVENT_SLACK_MS = 120_000;
+const GIB = 1024 ** 3;
+// The archive and each file are held in memory whole.
+const MAX_ARCHIVE_BYTES = 2 * GIB;
+const MAX_FILE_BYTES = GIB;
+const MAX_BUILD_BYTES = 4 * GIB;
+const CONTROL_CHARACTER = /[\x00-\x1f\x7f]/;
 
-/** Why a preview has no build to deploy, as opposed to a deploy that failed. */
 export class BuildError extends Error {
 	name = 'BuildError';
 }
 
-export interface BuildCommit {
+interface BuildCommit {
+	number: number;
 	sha: string;
 	branch: string;
 }
 
 const short = (sha: string) => sha.slice(0, 7);
 
-/** The token cannot read Actions, which waiting cannot fix. */
 function isPermissionError(error: unknown): boolean {
 	return error instanceof GitHubApiError && (error.status === 401 || error.status === 403);
 }
@@ -66,7 +71,27 @@ async function newestBuild(
 	return newest;
 }
 
-/** Waits for the newest build of the commit to finish, and fails unless it succeeded. */
+/** A PR that closed or moved on no longer wants this commit's build. One that cannot be read is checked after the deploy. */
+async function stopIfSuperseded(
+	{ github, inputs }: PreviewContext,
+	commit: BuildCommit,
+	warn: (message: string) => void
+): Promise<void> {
+	let pullRequest: PullRequest;
+	try {
+		pullRequest = await github.pullRequest(commit.number);
+	} catch (error) {
+		warn(`Could not check PR #${commit.number}: ${(error as Error).message}`);
+		return;
+	}
+	const { state, head } = pullRequest;
+	if (state !== 'open' || head.sha !== commit.sha) {
+		throw new BuildError(
+			`Stopped before deploying the ${inputs.buildWorkflow} build of ${short(commit.sha)}: PR #${commit.number} is ${state} at ${short(head.sha)}`
+		);
+	}
+}
+
 async function waitForBuild(context: PreviewContext, commit: BuildCommit): Promise<WorkflowRun> {
 	const { inputs, log, now, sleep } = context;
 	const workflow = inputs.buildWorkflow!;
@@ -109,7 +134,9 @@ async function waitForBuild(context: PreviewContext, commit: BuildCommit): Promi
 							`build_workflow has to name a workflow that runs on pull_request for this repository's branches.`
 			);
 		}
-		await sleep(POLL_MS);
+		await sleep(Math.min(POLL_MS, deadline - now()));
+		// A superseded run would otherwise hold the PR's concurrency group until build_timeout.
+		await stopIfSuperseded(context, commit, (message) => say(message, true));
 	}
 }
 
@@ -127,20 +154,29 @@ async function findArtifact(context: PreviewContext, run: WorkflowRun): Promise<
 
 /** The CLI runs in this directory with the identity token and loads `.env` there; npm reads `.npmrc`; `.git` is no part of an app. */
 function isLeftOut(topLevel: string): boolean {
-	return topLevel === '.git' || topLevel === '.npmrc' || topLevel.startsWith('.env');
+	// A macOS runner's file system ignores case, so `.ENV` is the `.env` the CLI loads.
+	const name = topLevel.toLowerCase();
+	return name === '.git' || name === '.npmrc' || name.startsWith('.env');
 }
 
 function entryPath(name: string): string[] {
 	const segments = name.replace(/\/$/, '').split('/');
-	if (name.includes('\\') || name.includes('\0') || segments.some((segment) => ['', '.', '..'].includes(segment))) {
+	// A control character in a logged name could start a workflow command.
+	if (
+		name.includes('\\') ||
+		CONTROL_CHARACTER.test(name) ||
+		segments.some((segment) => ['', '.', '..'].includes(segment))
+	) {
 		throw new BuildError(`The artifact holds a path this action does not unpack: ${JSON.stringify(name)}`);
 	}
 	return segments;
 }
 
-/** Runs nothing from the archive, and writes only regular files and directories, inside `directory`. */
+/** Checks every entry against the central directory before writing any. */
 async function unpack(context: PreviewContext, archive: Buffer, directory: string): Promise<void> {
 	const leftOut = new Set<string>();
+	const kept: { entry: ZipEntry; target: string }[] = [];
+	let total = 0;
 	for (const entry of zipEntries(archive)) {
 		const segments = entryPath(entry.name);
 		if (isLeftOut(segments[0])) {
@@ -150,7 +186,15 @@ async function unpack(context: PreviewContext, archive: Buffer, directory: strin
 		if (entry.symbolicLink) {
 			throw new BuildError(`The artifact holds a symbolic link, which this action does not deploy: ${entry.name}`);
 		}
-		const target = join(directory, ...segments);
+		total += entry.size;
+		if (entry.size > MAX_FILE_BYTES || total > MAX_BUILD_BYTES) {
+			throw new BuildError(
+				`The artifact unpacks to more than this action deploys (${MAX_FILE_BYTES / GIB} GiB a file, ${MAX_BUILD_BYTES / GIB} GiB in all), at ${entry.name}`
+			);
+		}
+		kept.push({ entry, target: join(directory, ...segments) });
+	}
+	for (const { entry, target } of kept) {
 		if (entry.directory) {
 			await mkdir(target, { recursive: true });
 			continue;
@@ -161,22 +205,28 @@ async function unpack(context: PreviewContext, archive: Buffer, directory: strin
 	if (leftOut.size > 0) context.log.info(`Left out of the deploy: ${[...leftOut].sort().join(', ')}`);
 }
 
-/** Waits for the commit's build and unpacks its artifact into a new directory, which the caller removes. */
+/** The caller removes the directory it returns. */
 export async function downloadBuild(context: PreviewContext, commit: BuildCommit): Promise<string> {
 	const run = await waitForBuild(context, commit);
 	const artifact = await findArtifact(context, run);
 	const name = context.inputs.buildArtifact;
 	if (!artifact) throw new BuildError(`${run.html_url} has no artifact named ${name}: it uploaded none, or it expired`);
 	if (artifact.expired) throw new BuildError(`The ${name} artifact of ${run.html_url} has expired: rerun that build`);
+	if ((artifact.size_in_bytes ?? 0) > MAX_ARCHIVE_BYTES) {
+		throw new BuildError(
+			`The ${name} artifact of ${run.html_url} is larger than the ${MAX_ARCHIVE_BYTES / GIB} GiB this action downloads`
+		);
+	}
 	let archive: Buffer;
 	try {
-		archive = await context.github.artifactArchive(artifact.id);
+		archive = await context.github.artifactArchive(artifact.id, MAX_ARCHIVE_BYTES);
 	} catch (error) {
 		throw isPermissionError(error) ? permissionError(error) : error;
 	}
 	const directory = await mkdtemp(join(context.scratch, 'harper-build-'));
 	try {
 		await unpack(context, archive, directory);
+		await stopIfSuperseded(context, commit, (message) => context.log.warning(message));
 	} catch (error) {
 		await rm(directory, { recursive: true, force: true });
 		throw error;

@@ -4,7 +4,10 @@ const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
 const WORKFLOW_FILE = /^[\w.-]+\.ya?ml$/;
 // The characters GitHub refuses in an artifact name.
 const ARTIFACT_NAME = /^[^":<>|*?\\/\r\n]+$/;
-const URL_PATH_BASE = 'https://preview.invalid';
+// A URL parser drops tabs and newlines and reads `\` as `/`, either of which could turn the path into a host.
+const URL_PATH = /^\/(?![/\\])[^\\\s\x00-\x1f\x7f]*$/;
+// Each selects a source of its own, in place of the build the action downloads.
+const SOURCE_ARGUMENTS = new Set(['package', 'deployment_id']);
 /** The first release with `harper preview`; `^5.4` would not match it, or any 5.4 prerelease. */
 export const DEFAULT_HARPER_VERSION = '>=5.4.0-alpha.1 <6';
 // The action authenticates with the job's identity token alone, and `target` is its own input.
@@ -151,16 +154,11 @@ function artifactInput(env: NodeJS.ProcessEnv): string {
 	return name;
 }
 
-/** The path is resolved against the URL the CLI prints, which it must not leave. */
 function urlPathInput(env: NodeJS.ProcessEnv, preview: boolean): string | undefined {
 	const path = optionalInput(env, 'URL_PATH');
 	if (path === undefined) return undefined;
 	if (!preview) throw new Error('Input url_path applies to the preview URL: set it only with preview: true');
-	let origin: string | undefined;
-	try {
-		origin = new URL(path, `${URL_PATH_BASE}/`).origin;
-	} catch {}
-	if (!path.startsWith('/') || path.startsWith('//') || origin !== URL_PATH_BASE) {
+	if (!URL_PATH.test(path)) {
 		throw new Error(`Input url_path must be a path on the preview's host, such as /shop, got ${JSON.stringify(path)}`);
 	}
 	return path;
@@ -174,6 +172,11 @@ export function readInputs(env: NodeJS.ProcessEnv): Inputs {
 	const preview = booleanInput(env, 'PREVIEW', false);
 	const ref = optionalInput(env, 'REF');
 	const buildWorkflow = buildWorkflowInput(env, preview);
+	const args = extraArguments(env);
+	const source = buildWorkflow && args.map((line) => line.match(ARGUMENT)![1]).find((key) => SOURCE_ARGUMENTS.has(key));
+	if (source) {
+		throw new Error(`Input args cannot set ${source} with build_workflow, which deploys the build it downloads`);
+	}
 	return {
 		target: targetInput(env),
 		app,
@@ -190,7 +193,7 @@ export function readInputs(env: NodeJS.ProcessEnv): Inputs {
 		comment: booleanInput(env, 'COMMENT', true),
 		githubDeployment: booleanInput(env, 'GITHUB_DEPLOYMENT', true),
 		deploymentEnvironment: optionalInput(env, 'DEPLOYMENT_ENVIRONMENT') ?? `${app}-preview`,
-		args: extraArguments(env),
+		args,
 		harperVersion: optionalInput(env, 'HARPER_VERSION') ?? DEFAULT_HARPER_VERSION,
 		timeoutMinutes: minutesInput('timeout_minutes', optionalInput(env, 'TIMEOUT_MINUTES'), 30),
 		githubToken: env.INPUT_GITHUB_TOKEN ?? '',

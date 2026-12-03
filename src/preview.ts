@@ -20,12 +20,10 @@ export interface PreviewContext {
 	github: GitHubApi;
 	log: WorkflowLog;
 	repository: string;
-	/** This workflow run, from GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT. */
 	run: { id: string; attempt: number };
 	runUrl: string;
 	sleep: (milliseconds: number) => Promise<void>;
 	now: () => number;
-	/** Where a downloaded build is unpacked: the runner's temporary directory. */
 	scratch: string;
 }
 
@@ -221,6 +219,12 @@ function previewDeployArguments({ inputs }: PreviewContext, pullRequest: PullReq
 	];
 }
 
+/** A superseded commit's build is often cancelled by the newer one's, which is no failure of this run. */
+function settleSuperseded({ log }: PreviewContext, deployFailure: Error | undefined): void {
+	if (deployFailure instanceof BuildError) log.warning(deployFailure.message);
+	else if (deployFailure) throw deployFailure;
+}
+
 /** The CLI prints the host's root, where an application served under a path answers 404. */
 function previewUrl({ inputs, log }: PreviewContext, stdout: string): string | undefined {
 	const printed = stdout.match(PREVIEW_URL)?.[1];
@@ -230,11 +234,12 @@ function previewUrl({ inputs, log }: PreviewContext, stdout: string): string | u
 	}
 	if (!inputs.urlPath) return printed;
 	try {
-		return new URL(inputs.urlPath, printed).href;
-	} catch {
-		log.warning(`harper preview deploy printed ${printed}, which is not a URL to add url_path to`);
-		return printed;
-	}
+		const host = new URL(printed);
+		const url = new URL(inputs.urlPath, host);
+		if (url.origin === host.origin) return url.href;
+	} catch {}
+	log.warning(`harper preview deploy printed ${printed}, which url_path cannot be added to`);
+	return printed;
 }
 
 /** Undefined when GitHub cannot say; its close event, or the cluster's expiry, still removes the preview. */
@@ -270,7 +275,11 @@ async function deployPreview(context: PreviewContext, pullRequest: PullRequestEv
 	} catch (error) {
 		deployFailure = error as Error;
 	} finally {
-		if (build) await rm(build, { recursive: true, force: true });
+		if (build) {
+			await rm(build, { recursive: true, force: true }).catch((error) =>
+				log.warning(`Could not remove the downloaded build: ${error.message}`)
+			);
+		}
 	}
 
 	// Closed while this deployed: the close event's cleanup may have run first, and found nothing to drop.
@@ -282,18 +291,17 @@ async function deployPreview(context: PreviewContext, pullRequest: PullRequestEv
 			throw deployFailure ?? error;
 		});
 		if (outcome === 'dropped') {
-			if (deployFailure) throw deployFailure;
+			settleSuperseded(context, deployFailure);
 			return { outcome };
 		}
 	}
 	// A newer commit's run reports for this PR now: reporting here could replace its comment and retire its Deployment.
 	if (after && after.head.sha !== sha) {
 		if (!deployFailure && deployment !== undefined) await retireDeployments(context, number, { olderThan: deployment });
-		await finishDeployment(context, deployment, deployFailure ? 'failure' : 'inactive');
+		const failed = deployFailure && !(deployFailure instanceof BuildError);
+		await finishDeployment(context, deployment, failed ? 'failure' : 'inactive');
 		log.notice(`Not reporting ${short(sha)}: PR #${number} has moved on to ${short(after.head.sha)}.`);
-		// A superseded commit's build is often cancelled by the newer one's, which is no failure of this run.
-		if (deployFailure instanceof BuildError) log.warning(deployFailure.message);
-		else if (deployFailure) throw deployFailure;
+		settleSuperseded(context, deployFailure);
 		return { outcome: 'skipped' };
 	}
 	if (deployFailure) {

@@ -1,5 +1,5 @@
 import { deepStrictEqual, match, ok, rejects, strictEqual } from 'node:assert';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { after, afterEach, before, beforeEach, suite, test } from 'node:test';
@@ -43,7 +43,12 @@ const APP: ZipFile[] = [
 	{ name: '.env.local', contents: 'SECRET=2' },
 	{ name: '.npmrc', contents: 'registry=https://registry.example.com/' },
 	{ name: '.git/config', contents: '[core]' },
+	{ name: '.ENV.production', contents: 'SECRET=3' },
+	{ name: '.Env.local', contents: 'SECRET=4' },
+	{ name: '.NPMRC', contents: 'registry=https://registry.example.com/' },
+	{ name: '.GIT/config', contents: '[core]' },
 ];
+const GIB = 1024 ** 3;
 
 /** Every regular file under `directory`, with its contents. */
 function snapshot(directory: string): Record<string, string> {
@@ -296,14 +301,17 @@ suite('runPreview', () => {
 			strictEqual(fake.deployments[0].statuses.at(-1)?.environment_url, url);
 		});
 
-		test('url_path leaves alone a URL it cannot resolve against', async () => {
+		test('url_path leaves alone a URL it cannot resolve against, or would take to another host', async () => {
 			const result = await runPreview(
 				context(() => ({ stdout: 'Preview: fix-cart\n' }), { INPUT_URL_PATH: '/shop' }),
 				'pull_request_target',
 				pullRequestEvent('opened')
 			);
 			strictEqual(result.url, 'fix-cart');
-			match(warnings[0], /not a URL to add url_path to/);
+			match(warnings[0], /printed fix-cart, which url_path cannot be added to/);
+			const elsewhere = context(undefined, { INPUT_URL_PATH: '/shop' });
+			elsewhere.inputs.urlPath = '/\\evil.example.com/';
+			strictEqual((await runPreview(elsewhere, 'pull_request_target', pullRequestEvent('opened'))).url, URL);
 		});
 
 		test('comment and github_deployment turn those surfaces off', async () => {
@@ -631,7 +639,11 @@ suite('runPreview', () => {
 			strictEqual(cwd.startsWith(join(scratch, 'harper-build-')), true);
 			strictEqual(existsSync(cwd), false);
 			deepStrictEqual(fake.archiveAuthorizations, [undefined]);
-			ok(infos.includes('Left out of the deploy: .env, .env.local, .git, .npmrc'));
+			ok(
+				infos.includes(
+					'Left out of the deploy: .ENV.production, .Env.local, .GIT, .NPMRC, .env, .env.local, .git, .npmrc'
+				)
+			);
 			ok(infos.includes('Deploying the build from https://github.com/acme/shop/actions/runs/100'));
 		});
 
@@ -693,6 +705,88 @@ suite('runPreview', () => {
 			);
 			deepStrictEqual(delays, [15_000, 15_000, 15_000, 15_000]);
 		});
+
+		test('looks one last time at build_timeout, and not after it', async () => {
+			build({ status: 'in_progress', conclusion: null });
+			await failedPreview({ ...BUILD, INPUT_BUILD_TIMEOUT: '0.1' }, /still in_progress after 0\.1 minutes/);
+			deepStrictEqual(delays, [6000]);
+		});
+
+		test('stops waiting when the PR moves on, leaving the newer commit to report', async () => {
+			fake.setPullRequest(12, { state: 'open', sha: SHA }, { state: 'open', sha: NEWER_SHA });
+			const result = await runPreview(
+				context(undefined, BUILD),
+				'pull_request_target',
+				pullRequestEvent('synchronize')
+			);
+			strictEqual(result.outcome, 'skipped');
+			deepStrictEqual(delays, [15_000]);
+			strictEqual(calls.length, 0);
+			match(
+				warnings[0],
+				/Stopped before deploying the preview-build\.yaml build of aaaaaaa: PR #12 is open at bbbbbbb/
+			);
+			deepStrictEqual(statesOf(), ['in_progress', 'inactive']);
+			strictEqual(fake.comments.length, 0);
+		});
+
+		test('does not deploy a build whose PR closed while it downloaded', async () => {
+			build();
+			fake.setPullRequest(12, { state: 'open', sha: SHA }, { state: 'closed', sha: SHA });
+			const result = await runPreview(context(undefined, BUILD), 'pull_request_target', pullRequestEvent('opened'));
+			strictEqual(result.outcome, 'dropped');
+			deepStrictEqual(
+				calls.map(({ args }) => args[1]),
+				['drop']
+			);
+			match(warnings[0], /PR #12 is closed at aaaaaaa/);
+			deepStrictEqual(readdirSync(scratch), []);
+		});
+
+		test('keeps waiting when the PR cannot be read meanwhile', async () => {
+			let run: FakeWorkflowRun | undefined;
+			onSleep = () => {
+				fake.failNext(/GET \/pulls\/12$/, 404);
+				run ??= build();
+			};
+			strictEqual(
+				(await runPreview(context(undefined, BUILD), 'pull_request_target', pullRequestEvent('opened'))).outcome,
+				'deployed'
+			);
+			match(warnings[0], /Could not check PR #12: GET .* answered 404/);
+		});
+
+		test('warns, and still reports, when it cannot remove the build', { skip: process.getuid?.() === 0 }, async () => {
+			build();
+			const script: HarperScript = () => {
+				chmodSync(scratch, 0o500);
+				return { stdout: DEPLOY_OUTPUT };
+			};
+			try {
+				const result = await runPreview(context(script, BUILD), 'pull_request_target', pullRequestEvent('opened'));
+				strictEqual(result.outcome, 'deployed');
+				match(warnings[0], /Could not remove the downloaded build/);
+			} finally {
+				chmodSync(scratch, 0o700);
+			}
+		});
+
+		test('refuses an artifact larger than it downloads', async () => {
+			build();
+			fake.artifacts[0].size = 2 * GIB + 1;
+			await failedPreview(BUILD, /runs\/100 is larger than the 2 GiB this action downloads/);
+			deepStrictEqual(fake.archiveAuthorizations, []);
+		});
+
+		for (const [what, files] of [
+			['a file', [{ name: 'big', contents: 'x', declaredSize: GIB + 1 }]],
+			['in all', [1, 2, 3, 4, 5].map((index) => ({ name: `part-${index}`, contents: 'x', declaredSize: GIB }))],
+		] as [string, ZipFile[]][]) {
+			test(`refuses a build larger than it deploys, ${what}`, async () => {
+				build({}, files);
+				await failedPreview(BUILD, /unpacks to more than this action deploys \(1 GiB a file, 4 GiB in all\)/);
+			});
+		}
 
 		for (const conclusion of ['failure', 'cancelled', 'skipped']) {
 			test(`a build that finished as ${conclusion} fails the preview, with a link to it`, async () => {
@@ -769,6 +863,11 @@ suite('runPreview', () => {
 			],
 			['an absolute path', [{ name: '/etc/cron.d/x', contents: 'x' }], /path this action does not unpack/],
 			['a backslash path', [{ name: '..\\escape', contents: 'x' }], /path this action does not unpack/],
+			[
+				'a control character in a name',
+				[{ name: '.env\n::stop-commands::x', contents: 'x' }],
+				/does not unpack: "\.env\\n::stop-commands::x"/,
+			],
 			[
 				'one file twice',
 				[

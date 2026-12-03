@@ -75,6 +75,19 @@ suite('zipEntries', () => {
 		throws(() => [...zipEntries(makeZip([{ name: 'secret', contents: 'x', flags: 1 }]))], /secret is encrypted/);
 	});
 
+	test('refuses a ZIP64 field too short for the sizes its header marks', () => {
+		const archive = makeZip([{ name: 'a.js', contents: 'one' }], { zip64: true });
+		const central = archive.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+		archive.writeUInt16LE(8, central + 46 + 'a.js'.length + 2);
+		throws(() => [...zipEntries(archive)], /a\.js has a short ZIP64 field/);
+	});
+
+	test('refuses an entry that runs past its central directory', () => {
+		const archive = makeZip(FILES);
+		archive.writeUInt32LE(50, archive.length - 22 + 12);
+		throws(() => [...zipEntries(archive)], /central directory is damaged/);
+	});
+
 	test('reads no Unix mode from an archive made elsewhere', () => {
 		const archive = makeZip([{ name: 'link', contents: 'x', mode: 0o120777 }]);
 		archive.writeUInt8(0, archive.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 5);
