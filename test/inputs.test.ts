@@ -116,4 +116,78 @@ suite('readInputs', () => {
 			);
 		}
 	});
+	suite('build_workflow', () => {
+		const preview = { ...required, INPUT_PREVIEW: 'true', INPUT_BUILD_WORKFLOW: 'preview-build.yaml' };
+
+		test('deploys a payload, from preview-app, waiting up to 20 minutes', () => {
+			const inputs = readInputs(preview);
+			strictEqual(inputs.buildWorkflow, 'preview-build.yaml');
+			strictEqual(inputs.byRef, false);
+			strictEqual(inputs.buildArtifact, 'preview-app');
+			strictEqual(inputs.buildTimeoutMinutes, 20);
+			strictEqual(readInputs({ ...preview, INPUT_BY_REF: 'false', INPUT_REF: 'abc' }).byRef, false);
+			strictEqual(
+				readInputs({ ...preview, INPUT_BUILD_ARTIFACT: 'site', INPUT_BUILD_TIMEOUT: '5' }).buildArtifact,
+				'site'
+			);
+			strictEqual(readInputs({ ...preview, INPUT_BUILD_TIMEOUT: '5' }).buildTimeoutMinutes, 5);
+		});
+
+		test('is for previews only', () => {
+			throws(
+				() => readInputs({ ...required, INPUT_BUILD_WORKFLOW: 'preview-build.yaml' }),
+				/build_workflow is for previews/
+			);
+		});
+
+		test('refuses an explicit path or by_ref: true, which would deploy something else', () => {
+			throws(() => readInputs({ ...preview, INPUT_PATH: '.' }), /leave path unset/);
+			throws(() => readInputs({ ...preview, INPUT_BY_REF: 'true' }), /by_ref cannot be true/);
+		});
+
+		test('takes only a workflow file name', () => {
+			for (const workflow of ['../preview-build.yaml', '.github/workflows/build.yaml', 'build', '123', 'a b.yml']) {
+				throws(() => readInputs({ ...preview, INPUT_BUILD_WORKFLOW: workflow }), /workflow file name/, workflow);
+			}
+			strictEqual(
+				readInputs({ ...preview, INPUT_BUILD_WORKFLOW: 'build_app.v2.yml' }).buildWorkflow,
+				'build_app.v2.yml'
+			);
+		});
+
+		test('refuses an artifact name GitHub would refuse, and a timeout that is not positive', () => {
+			for (const name of ['a/b', 'a:b', 'a\\b']) {
+				throws(() => readInputs({ ...preview, INPUT_BUILD_ARTIFACT: name }), /not an artifact name/, name);
+			}
+			throws(() => readInputs({ ...preview, INPUT_BUILD_TIMEOUT: '0' }), /build_timeout must be a positive number/);
+		});
+	});
+
+	suite('url_path', () => {
+		const preview = { ...required, INPUT_PREVIEW: 'true' };
+
+		test('takes a path on the preview host', () => {
+			for (const path of ['/shop', '/shop/', '/docs/en?tab=1#top', '/']) {
+				strictEqual(readInputs({ ...preview, INPUT_URL_PATH: path }).urlPath, path);
+			}
+			strictEqual(readInputs(preview).urlPath, undefined);
+		});
+
+		test('refuses anything that could leave the host', () => {
+			for (const path of [
+				'shop',
+				'//evil.example.com/',
+				'/\\evil.example.com',
+				'/\t/evil.example.com',
+				'https://evil.example.com/',
+				'javascript:alert(1)',
+			]) {
+				throws(() => readInputs({ ...preview, INPUT_URL_PATH: path }), /path on the preview's host/, path);
+			}
+		});
+
+		test('is for previews only', () => {
+			throws(() => readInputs({ ...required, INPUT_URL_PATH: '/shop' }), /url_path applies to the preview URL/);
+		});
+	});
 });

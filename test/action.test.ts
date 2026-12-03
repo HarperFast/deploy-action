@@ -1,7 +1,7 @@
 import { deepStrictEqual, doesNotMatch, match, ok, strictEqual } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { suite, test } from 'node:test';
-import { DEFAULT_HARPER_VERSION } from '../src/inputs.ts';
+import { DEFAULT_HARPER_VERSION, readInputs } from '../src/inputs.ts';
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 const action = read('action.yml');
@@ -37,6 +37,16 @@ suite('action.yml', () => {
 
 	test('the default CLI matches the script’s fallback', () => {
 		match(action, new RegExp(`default: '${DEFAULT_HARPER_VERSION}'`));
+	});
+
+	test('the build defaults match the script’s fallbacks', () => {
+		const inputs = readInputs({ INPUT_TARGET: 'https://cluster.example.com/', INPUT_APP: 'shop' });
+		match(action, new RegExp(`\n  build_artifact:\n.*\n    default: ${inputs.buildArtifact}\n`));
+		match(action, new RegExp(`\n  build_timeout:\n.*\n    default: '${inputs.buildTimeoutMinutes}'\n`));
+	});
+
+	test('path has no default, so that an explicit one can be refused beside build_workflow', () => {
+		match(action, /\n  path:\n    description: .*\n  by_ref:/);
 	});
 
 	test('pins third-party actions to a commit', () => {

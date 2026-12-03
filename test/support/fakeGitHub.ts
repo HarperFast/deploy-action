@@ -42,6 +42,18 @@ export interface FakeWorkflowRun {
 	event: string;
 	status: string;
 	conclusion: string | null;
+	run_number?: number;
+	created_at?: string;
+	html_url?: string;
+	head_repository?: { full_name: string };
+}
+
+export interface FakeArtifact {
+	id: number;
+	run: number;
+	name: string;
+	expired: boolean;
+	archive: Buffer;
 }
 
 const REPOSITORY_ROUTE = /^\/repos\/[^/]+\/[^/]+(\/.*)$/;
@@ -67,6 +79,9 @@ export class FakeGitHub {
 	/** Oldest first; the last commit is the branch's head. */
 	branches = new Map<string, string[]>();
 	workflowRuns: FakeWorkflowRun[] = [];
+	artifacts: FakeArtifact[] = [];
+	/** The Authorization header of each archive download from the signed URL. */
+	archiveAuthorizations: (string | undefined)[] = [];
 	refWrites: { method: string; ref: string; sha: string; force?: boolean }[] = [];
 	#pullRequests = new Map<number, PullRequestSnapshot[]>();
 	#failures: { pattern: RegExp; status: number }[] = [];
@@ -226,6 +241,43 @@ export class FakeGitHub {
 					run.head_branch === url.searchParams.get('branch')
 			);
 			return this.#page(response, url, workflow_runs, 'workflow_runs');
+		}
+		if ((match = route.match(/^GET \/actions\/workflows\/([^/]+)\/runs$/))) {
+			const workflow = decodeURIComponent(match[1]);
+			const workflow_runs = this.workflowRuns
+				.filter(
+					(run) =>
+						run.path === `.github/workflows/${workflow}` &&
+						run.head_sha === url.searchParams.get('head_sha') &&
+						run.event === url.searchParams.get('event')
+				)
+				.toSorted((a, b) => b.id - a.id);
+			return this.#page(response, url, workflow_runs, 'workflow_runs');
+		}
+		if ((match = route.match(/^GET \/actions\/runs\/(\d+)$/))) {
+			const run = this.workflowRuns.find(({ id }) => id === Number(match![1]));
+			if (!run) return this.#json(response, 404, { message: 'Not Found' });
+			return this.#json(response, 200, run);
+		}
+		if ((match = route.match(/^GET \/actions\/runs\/(\d+)\/artifacts$/))) {
+			const artifacts = this.artifacts
+				.filter(({ run, name }) => run === Number(match![1]) && name === url.searchParams.get('name'))
+				.map(({ id, name, expired, archive }) => ({ id, name, expired, size_in_bytes: archive.length }));
+			return this.#page(response, url, artifacts, 'artifacts');
+		}
+		if ((match = route.match(/^GET \/actions\/artifacts\/(\d+)\/zip$/))) {
+			if (!this.artifacts.some(({ id }) => id === Number(match![1]))) {
+				return this.#json(response, 404, { message: 'Not Found' });
+			}
+			response.writeHead(302, { location: `${this.url}/signed-archives/${match[1]}?sig=fake` });
+			return void response.end();
+		}
+		if ((match = route.match(/^GET \/signed-archives\/(\d+)$/))) {
+			this.archiveAuthorizations.push(request.headers.authorization);
+			const artifact = this.artifacts.find(({ id }) => id === Number(match![1]));
+			if (!artifact) return this.#json(response, 404, { message: 'Not Found' });
+			response.writeHead(200, { 'content-type': 'application/zip' });
+			return void response.end(artifact.archive);
 		}
 		return this.#json(response, 404, { message: `No fake for ${route}` });
 	}

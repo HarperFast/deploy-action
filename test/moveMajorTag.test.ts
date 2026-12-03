@@ -75,7 +75,11 @@ suite('moveMajorTag', () => {
 			tag,
 			branch: 'main',
 			requiredWorkflows: [CI, E2E],
-			log: { notice: (message) => notices.push(message), warning: (message) => warnings.push(message) },
+			log: {
+				info: () => {},
+				notice: (message) => notices.push(message),
+				warning: (message) => warnings.push(message),
+			},
 		};
 	}
 

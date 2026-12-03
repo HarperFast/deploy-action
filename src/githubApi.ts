@@ -1,6 +1,7 @@
 const GET_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 1000;
 const REQUEST_TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 
 export class GitHubApiError extends Error {
 	status: number;
@@ -47,6 +48,26 @@ export interface NewDeploymentStatus {
 	environment_url?: string;
 }
 
+export interface WorkflowRun {
+	id: number;
+	run_number: number;
+	event: string;
+	status: string;
+	conclusion: string | null;
+	head_sha: string;
+	head_branch: string | null;
+	head_repository?: { full_name?: string } | null;
+	html_url: string;
+	created_at: string;
+}
+
+export interface Artifact {
+	id: number;
+	name: string;
+	expired: boolean;
+	size_in_bytes?: number;
+}
+
 export interface GitHubApiOptions {
 	apiUrl: string;
 	token: string;
@@ -76,7 +97,16 @@ export class GitHubApi {
 		this.#sleep = sleep;
 	}
 
-	async #send(method: string, url: string, body?: unknown): Promise<Response> {
+	get #repositoryUrl(): string {
+		return `${this.#apiUrl}/repos/${this.#repository}`;
+	}
+
+	async #send(
+		method: string,
+		url: string,
+		body?: unknown,
+		redirect: 'follow' | 'manual' = 'follow'
+	): Promise<Response> {
 		const attempts = method === 'GET' ? GET_ATTEMPTS : 1;
 		for (let attempt = 1; ; attempt++) {
 			try {
@@ -90,9 +120,12 @@ export class GitHubApi {
 						'X-GitHub-Api-Version': '2022-11-28',
 					},
 					body: body === undefined ? undefined : JSON.stringify(body),
+					redirect,
 					signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 				});
-				if (response.ok) return response;
+				if (response.ok || (redirect === 'manual' && response.status >= 300 && response.status < 400)) {
+					return response;
+				}
 				const failure = new GitHubApiError(method, url, response.status, await response.text());
 				if (response.status < 500 || attempt >= attempts) throw failure;
 			} catch (error) {
@@ -104,15 +137,17 @@ export class GitHubApi {
 	}
 
 	async #json<T>(method: string, path: string, body?: unknown): Promise<T> {
-		const response = await this.#send(method, `${this.#apiUrl}/repos/${this.#repository}${path}`, body);
+		const response = await this.#send(method, `${this.#repositoryUrl}${path}`, body);
 		return response.json() as Promise<T>;
 	}
 
-	async *#pages<T>(path: string): AsyncGenerator<T> {
-		let url: string | undefined = `${this.#apiUrl}/repos/${this.#repository}${path}`;
+	/** `field` names the list in an object-wrapped page, as the Actions endpoints answer. */
+	async *#pages<T>(path: string, field?: string): AsyncGenerator<T> {
+		let url: string | undefined = `${this.#repositoryUrl}${path}`;
 		while (url) {
 			const response: Response = await this.#send('GET', url);
-			yield* (await response.json()) as T[];
+			const page: any = await response.json();
+			yield* (field ? page[field] : page) as T[];
 			url = nextPage(response.headers.get('link'));
 		}
 	}
@@ -157,5 +192,41 @@ export class GitHubApi {
 	setDeploymentStatus(id: number, status: NewDeploymentStatus): Promise<DeploymentStatus> {
 		// Every PR shares one environment, so GitHub's automatic retirement would take down the other PRs' previews.
 		return this.#json('POST', `/deployments/${id}/statuses`, { ...status, auto_inactive: false });
+	}
+
+	/** Newest first. */
+	workflowRuns(workflow: string, { event, headSha }: { event: string; headSha: string }): AsyncGenerator<WorkflowRun> {
+		const query = new URLSearchParams({ event, head_sha: headSha, per_page: '100' });
+		return this.#pages(`/actions/workflows/${encodeURIComponent(workflow)}/runs?${query}`, 'workflow_runs');
+	}
+
+	workflowRun(id: string): Promise<WorkflowRun> {
+		return this.#json('GET', `/actions/runs/${encodeURIComponent(id)}`);
+	}
+
+	runArtifacts(runId: number, name: string): AsyncGenerator<Artifact> {
+		const query = new URLSearchParams({ name, per_page: '100' });
+		return this.#pages(`/actions/runs/${runId}/artifacts?${query}`, 'artifacts');
+	}
+
+	/** GitHub answers with a short-lived signed URL, fetched without the token so that it stays with GitHub's API. */
+	async artifactArchive(id: number): Promise<Buffer> {
+		const url = `${this.#repositoryUrl}/actions/artifacts/${id}/zip`;
+		const redirect = await this.#send('GET', url, undefined, 'manual');
+		if (redirect.ok) return Buffer.from(await redirect.arrayBuffer());
+		const location = redirect.headers.get('location');
+		if (!location) throw new GitHubApiError('GET', url, redirect.status, 'no Location for the archive');
+		const archiveUrl = new URL(location, url);
+		for (let attempt = 1; ; attempt++) {
+			try {
+				const response = await fetch(archiveUrl, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+				if (response.ok) return Buffer.from(await response.arrayBuffer());
+				throw new GitHubApiError('GET', archiveUrl.href, response.status, await response.text());
+			} catch (error) {
+				if (error instanceof GitHubApiError && error.status < 500) throw error;
+				if (attempt >= GET_ATTEMPTS) throw error;
+			}
+			await this.#sleep(attempt * RETRY_DELAY_MS);
+		}
 	}
 }
